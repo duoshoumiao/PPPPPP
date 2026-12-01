@@ -473,6 +473,7 @@ sv_help = f"""
 - {prefix}清日常排序 5 1 3  (把1、3挪到5后面)
 - {prefix}黎明界积分 查询黎明界累计积分/强化点数
 - {prefix}我的支援 查询支援情况
+- {prefix}职阶计算 <职能-节点-等级.星级> [...] 例如：攻击型-4-4.2 治疗型-所有-4.2
 """.strip()
 
 validate = ""
@@ -4581,3 +4582,14 @@ async def list_clan_members(botev: BotEvent, acc: Account):
 
     img = await drawer.draw(["昵称", "UID", "等级", "职位"], content)
     await botev.finish(outp_b64(img))
+
+@register_tool("职阶计算", "role_mastery_calculation")
+async def role_mastery_calculation_config(botev: BotEvent):
+    msg = await botev.message()
+    targets = " ".join(msg)
+    del msg[:]
+    if not targets:
+        await botev.finish("请提供职阶要求，例如：#职阶计算 攻击型-4-4.2 治疗型-所有-4.2")
+    return {
+        "role_mastery_targets": targets,
+    }
