@@ -1204,30 +1204,28 @@ async def _remove_unit_from_other_supports(client: pcrclient, support_info, unit
     SUPPORT_COOLDOWN = 1800  
     blocked_units = set()  
   
-    dungeon_positions = {eClanSupportMemberType.DUNGEON_SUPPORT_UNIT_1,  
-                         eClanSupportMemberType.DUNGEON_SUPPORT_UNIT_2}  
-    cb_positions = {eClanSupportMemberType.CLAN_BATTLE_SUPPORT_UNIT_1,  
-                    eClanSupportMemberType.CLAN_BATTLE_SUPPORT_UNIT_2}  
-    friend_positions = {1, 2}  
-  
-    # 构建"其他类型"的支援列表: (support_setting, api_support_type, type_name)  
-    other_supports = []  
-  
-    for support in (support_info.clan_support_units or []):  
-        if support.unit_id and support.unit_id != 0:  
-            # 判断是否属于当前目标类型（目标类型不算"其他"）  
-            is_target = (target_support_type == 1 and support.position in target_positions)  
-            if not is_target:  
-                if support.position in dungeon_positions:  
-                    other_supports.append((support, 1, "地下城"))  
-                elif support.position in cb_positions:  
-                    other_supports.append((support, 1, "会战"))  
-  
-    for support in (support_info.friend_support_units or []):  
-        if support.unit_id and support.unit_id != 0:  
-            is_target = (target_support_type == 2 and support.position in target_positions)  
-            if not is_target:  
-                other_supports.append((support, 2, "好友"))  
+    # 支援位分类（地下城/会战/好友）由 db 层统一维护
+    friend_category = db.support_slot_category['friend']
+
+    # 构建"其他类型"的支援列表: (support_setting, api_support_type, type_name)
+    other_supports = []
+
+    for support in (support_info.clan_support_units or []):
+        if support.unit_id and support.unit_id != 0:
+            category = db.get_support_slot_category(support.position, 'clan')
+            if category:
+                api_type, type_name = category
+                # 判断是否属于当前目标类型（目标类型不算"其他"）
+                is_target = (target_support_type == api_type and support.position in target_positions)
+                if not is_target:
+                    other_supports.append((support, api_type, type_name))
+
+    for support in (support_info.friend_support_units or []):
+        if support.unit_id and support.unit_id != 0:
+            is_target = (target_support_type == friend_category['api_support_type'] and support.position in target_positions)
+            if not is_target:
+                other_supports.append((support, friend_category['api_support_type'], friend_category['name']))
+
   
     # 检查目标角色是否在其他类型中  
     for uid in unit_ids:  
@@ -1791,74 +1789,11 @@ class one_click_ex_equip(Module):
         unit_attr = db.calc_unit_attribute(unit, read_story, client.data.ex_equips, exclude_ex_equip=True)  
         coefficient = db.unit_status_coefficient[1]  
   
-        # Build mapping: serial_id -> (owner_unit_id, slot_index_1based)  
-        equip_on_unit = {}  
-        for uid, u in client.data.unit.items():  
-            for slot_idx, ex_slot in enumerate(u.ex_equip_slot):  
-                if ex_slot.serial_id != 0:  
-                    equip_on_unit[ex_slot.serial_id] = (uid, slot_idx + 1)  
-  
-        # Build candidates per slot  
-        from collections import defaultdict  
-        slot_candidates = {}  
-  
-        for slot_id, ex_category in enumerate(  
-            [slot_data.slot_category_1, slot_data.slot_category_2, slot_data.slot_category_3], start=1  
-        ):  
-            candidates = []  
-            equip_groups = defaultdict(list)  
-            for ex in client.data.ex_equips.values():  
-                if db.ex_equipment_data[ex.ex_equipment_id].category != ex_category:  
-                    continue  
-                star = db.get_ex_equip_star_from_pt(ex.ex_equipment_id, ex.enhancement_pt)  
-                equip_groups[(ex.ex_equipment_id, star)].append(ex)  
-  
-            for (ex_id, star), ex_list in sorted(  
-                equip_groups.items(),  
-                key=lambda kv: (  
-                    db.ex_equipment_data[kv[0][0]].rarity,  
-                    kv[0][1],  
-                    kv[0][0],  
-                ),  
-                reverse=True,  
-            ):  
-                rarity = db.ex_equipment_data[ex_id].rarity  
-                attr = db.ex_equipment_data[ex_id].get_unit_attribute(star)  
-                bonus = unit_attr.ex_equipment_mul(attr).ceil()  
-                power = int(bonus.get_power(coefficient) + 0.5)  
-  
-                attr_parts = []  
-                for param_type, ch_name in UnitAttribute.index2ch.items():  
-                    en_name = UnitAttribute.index2name.get(param_type)  
-                    if en_name:  
-                        val = getattr(bonus, en_name, 0)  
-                        if val and val != 0:  
-                            attr_parts.append(f"{ch_name}{int(val)}")  
-                attr_str = "/".join(attr_parts) if attr_parts else "无属性"  
-  
-                equip_name = db.get_ex_equip_name(ex_id)  
-  
-                if rarity == 5:  
-                    # 彩装：每件单独列出，附带词条  
-                    for ex in sorted(ex_list, key=lambda e: e.serial_id in equip_on_unit):  
-                        sub_str = db.get_ex_equip_sub_status_str(ex.ex_equipment_id, ex.sub_status or [])  
-                        sid = ex.serial_id  
-                        on_others = [  
-                            (equip_on_unit[sid], sid)  
-                            for sid in [sid]  
-                            if sid in equip_on_unit and equip_on_unit[sid][0] != unit_id  
-                        ]  
-                        candidates.append((ex_id, star, equip_name, attr_str, power, [sid], on_others, sub_str))  
-                else:  
-                    # 非彩装：保持原有分组逻辑  
-                    serial_ids = sorted(  
-                        [e.serial_id for e in ex_list],  
-                        key=lambda sid: sid in equip_on_unit,  
-                    )  
-                    on_others = [(equip_on_unit[sid], sid) for sid in serial_ids if sid in equip_on_unit and equip_on_unit[sid][0] != unit_id]  
-                    candidates.append((ex_id, star, equip_name, attr_str, power, serial_ids, on_others, ""))  
-  
-            slot_candidates[slot_id] = candidates  
+        # 候选枚举与属性/战力计算统一走 db 层
+        slot_candidates, equip_on_unit = db.build_ex_equip_slot_candidates(
+            unit_id, client.data.unit, client.data.ex_equips, unit_attr, coefficient
+        )
+
   
         is_preview = selection == '试穿'  
   
@@ -2063,10 +1998,7 @@ class add_friend(Module):
         self._log(f"正在向玩家UID: {viewer_id} 发送好友申请...")  
   
         try:  
-            from ...model.requests import FriendRequestRequest  
-            req = FriendRequestRequest()  
-            req.target_viewer_id = viewer_id  
-            resp = await client.request(req)  
+            await client.send_friend_request(viewer_id)  
             self._log(f"已成功向玩家 {viewer_id} 发送好友申请！")  
         except Exception as e:  
             error_msg = str(e)  

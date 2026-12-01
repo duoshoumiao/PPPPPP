@@ -2003,7 +2003,106 @@ class database():
                 )
             )
 
-    @lazy_property
+    # 支援位分类表：地下城 / 会战 共用 support_unit_change_setting 的 support_type=1，
+    # 靠 position 区分（1/2 地下城，3/4 会战）；好友支援走独立接口，support_type=2，position 1/2。
+    support_slot_category: Dict[str, Dict[str, typing.Any]] = {
+        'dungeon': {'name': '地下城', 'api_support_type': 1, 'positions': {1, 2}},
+        'clan_battle': {'name': '会战', 'api_support_type': 1, 'positions': {3, 4}},
+        'friend': {'name': '好友', 'api_support_type': 2, 'positions': {1, 2}},
+    }
+
+    def get_support_slot_category(self, position: int, source: str = 'clan') -> Optional[Tuple[int, str]]:
+        """把支援位 position 映射为 (api support_type, 分类名)，未知位置返回 None。"""
+        keys = ('dungeon', 'clan_battle') if source == 'clan' else ('friend',)
+        for key in keys:
+            meta = self.support_slot_category[key]
+            if position in meta['positions']:
+                return meta['api_support_type'], meta['name']
+        return None
+
+    def build_ex_equip_slot_candidates(
+        self,
+        unit_id: int,
+        units: Dict[int, UnitData],
+        ex_equips: Dict[int, ExtraEquipInfo],
+        unit_attr: UnitAttribute,
+        coefficient: UnitStatusCoefficient,
+    ) -> Tuple[Dict[int, List[tuple]], Dict[int, Tuple[int, int]]]:
+        """枚举某角色三个 EX 槽位的候选装备。
+
+        返回 (slot_candidates, equip_on_unit)：
+        slot_candidates[slot_id] = [(ex_id, star, 名称, 属性串, 战力, serial_ids, on_others, 词条串), ...]
+        equip_on_unit[serial_id] = (持有者 unit_id, 槽位序号 1-based)
+        """
+        equip_on_unit: Dict[int, Tuple[int, int]] = {}
+        for uid, u in units.items():
+            for slot_idx, ex_slot in enumerate(u.ex_equip_slot):
+                if ex_slot.serial_id != 0:
+                    equip_on_unit[ex_slot.serial_id] = (uid, slot_idx + 1)
+
+        slot_data = self.unit_ex_equipment_slot[unit_id]
+        slot_candidates: Dict[int, List[tuple]] = {}
+
+        for slot_id, ex_category in enumerate(
+            [slot_data.slot_category_1, slot_data.slot_category_2, slot_data.slot_category_3], start=1
+        ):
+            candidates = []
+            equip_groups = defaultdict(list)
+            for ex in ex_equips.values():
+                if self.ex_equipment_data[ex.ex_equipment_id].category != ex_category:
+                    continue
+                star = self.get_ex_equip_star_from_pt(ex.ex_equipment_id, ex.enhancement_pt)
+                equip_groups[(ex.ex_equipment_id, star)].append(ex)
+
+            for (ex_id, star), ex_list in sorted(
+                equip_groups.items(),
+                key=lambda kv: (
+                    self.ex_equipment_data[kv[0][0]].rarity,
+                    kv[0][1],
+                    kv[0][0],
+                ),
+                reverse=True,
+            ):
+                rarity = self.ex_equipment_data[ex_id].rarity
+                attr = self.ex_equipment_data[ex_id].get_unit_attribute(star)
+                bonus = unit_attr.ex_equipment_mul(attr).ceil()
+                power = int(bonus.get_power(coefficient) + 0.5)
+
+                attr_parts = []
+                for param_type, ch_name in UnitAttribute.index2ch.items():
+                    en_name = UnitAttribute.index2name.get(param_type)
+                    if en_name:
+                        val = getattr(bonus, en_name, 0)
+                        if val and val != 0:
+                            attr_parts.append(f"{ch_name}{int(val)}")
+                attr_str = "/".join(attr_parts) if attr_parts else "无属性"
+
+                equip_name = self.get_ex_equip_name(ex_id)
+
+                if rarity == 5:
+                    # 彩装：每件单独列出，附带词条
+                    for ex in sorted(ex_list, key=lambda e: e.serial_id in equip_on_unit):
+                        sub_str = self.get_ex_equip_sub_status_str(ex.ex_equipment_id, ex.sub_status or [])
+                        sid = ex.serial_id
+                        on_others = [
+                            (equip_on_unit[sid], sid)
+                            for sid in [sid]
+                            if sid in equip_on_unit and equip_on_unit[sid][0] != unit_id
+                        ]
+                        candidates.append((ex_id, star, equip_name, attr_str, power, [sid], on_others, sub_str))
+                else:
+                    # 非彩装：保持原有分组逻辑
+                    serial_ids = sorted(
+                        [e.serial_id for e in ex_list],
+                        key=lambda sid: sid in equip_on_unit,
+                    )
+                    on_others = [(equip_on_unit[sid], sid) for sid in serial_ids if sid in equip_on_unit and equip_on_unit[sid][0] != unit_id]
+                    candidates.append((ex_id, star, equip_name, attr_str, power, serial_ids, on_others, ""))
+
+            slot_candidates[slot_id] = candidates
+
+        return slot_candidates, equip_on_unit
+
     def unit_ex_equipment_slot(self) -> Dict[int, UnitExEquipmentSlot]:
         with self.dbmgr.session() as db:
             return (
