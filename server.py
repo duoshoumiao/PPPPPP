@@ -456,6 +456,8 @@ sv_help = f"""
 - {prefix}挂地下城/会战/好友支援 [星级]角色1 [[星级]角色2]  设置角色为支援，星级可选(3/4/5)，如：#挂好友支援 3水电
 - {prefix}一键穿ex +角色名 试穿/数字 1 2 3      数字0表示不改动    
 - {prefix}添加好友
+- {prefix}踢人 [账号昵称] <玩家UID> 将指定玩家移出当前账号所在公会（仅管理员）
+- {prefix}公会成员 [账号昵称] 查看当前账号所在公会全体成员的昵称与UID
 - {prefix}日常面板 [昵称] 查看日常功能开关及配置（图片版）  
 - {prefix}日常详情 [昵称] 模块名 查看模块详细配置和可选值  
 - {prefix}日常开启 [昵称] 模块名/序号 开启指定日常功能  
@@ -4479,3 +4481,103 @@ async def check_arena_mission(botev: BotEvent, acc: Account):
 # @register_tool("获取导入", "get_library_import_data")
 # async def get_library_import(botev: BotEvent):
     # return {}
+
+@sv.on_prefix(f"{prefix}踢人", f"{prefix}踢除", f"{prefix}移除成员", f"{prefix}移除人员")
+@wrap_hoshino_event
+@wrap_accountmgr
+@wrap_account
+async def kick_clan_member(botev: BotEvent, acc: Account):
+    # 踢人为管理操作，需要群管理权限（ADMIN），不需要超管
+    if not await botev.is_admin():
+        await botev.finish("仅管理员可以踢人")
+
+    # 踢人只针对单个会长账号，不支持“所有/批量”
+    if isinstance(acc, AccountBatch):
+        await botev.finish("踢人请指定单个会长账号昵称，不要使用 所有/批量")
+
+    msg = await botev.message()
+    pcrid = msg[0] if msg else ""
+    if not pcrid:
+        await botev.finish(f"格式：{prefix}踢人 [账号昵称] <玩家UID>，如：{prefix}踢人 1234567890123")
+    if not pcrid.isdigit():
+        await botev.finish(f"玩家UID必须是数字：{pcrid}")
+
+    alias = escape(acc.alias)
+    client = acc.client
+    activated = False
+    result = ""
+    try:
+        await client.activate()
+        activated = True
+        from .autopcr.core.pcrclient import eLoginStatus
+        if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:
+            await client.login()
+        _ok, result = await client.clan_kick_member(int(pcrid))
+    except Exception as e:
+        logger.exception(f"{alias} 踢人失败")
+        result = f"踢人失败：{e}"
+    finally:
+        if activated:
+            client.deactivate()
+
+    await botev.finish(f"【{alias}】{result}")
+
+@sv.on_prefix(f"{prefix}公会成员", f"{prefix}公会列表", f"{prefix}成员列表", f"{prefix}查看公会")
+@wrap_hoshino_event
+@wrap_accountmgr
+@wrap_account
+async def list_clan_members(botev: BotEvent, acc: Account):
+    from .autopcr.core.pcrclient import eLoginStatus
+
+    ROLE_NAME = {40: "会长", 30: "副会长", 0: "成员"}
+
+    async def query_one(a: Account) -> Tuple[str, str, list]:
+        alias = escape(a.alias)
+        client = a.client
+        activated = False
+        try:
+            await client.activate()
+            activated = True
+            if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:
+                await client.login()
+            clan_name, members = await client.get_clan_members()
+        except Exception:
+            logger.exception(f"{alias} 查询公会成员失败")
+            return alias, "", []
+        finally:
+            if activated:
+                client.deactivate()
+
+        rows = []
+        for viewer_id, name, level, role in members:
+            role_val = int(role) if role is not None else 0
+            rows.append([escape(name or ""), str(viewer_id), str(level or ""), ROLE_NAME.get(role_val, "成员")])
+        return alias, clan_name or "", rows
+
+    if isinstance(acc, AccountBatch):
+        content = []
+        for alias in acc.enable_account:
+            try:
+                async with acc._parent.load(alias) as sub:
+                    sub_alias, clan_name, rows = await query_one(sub)
+            except Exception:
+                logger.exception(f"{alias} 查询公会成员失败")
+                sub_alias, clan_name, rows = alias, "", []
+            if rows:
+                title = f"【{escape(sub_alias)}】{clan_name}".strip()
+                content.append([title, "", "", ""])
+                content += rows
+            else:
+                content.append([escape(sub_alias), "#警告", "查询失败或无成员", ""])
+    else:
+        sub_alias, clan_name, rows = await query_one(acc)
+        if rows:
+            content = [[f"【{clan_name}】", "", "", ""]] + rows if clan_name else rows
+        else:
+            content = [[escape(sub_alias), "#警告", "查询失败或无成员", ""]]
+
+    if not content:
+        await botev.finish("没有可查询的账号")
+
+    img = await drawer.draw(["昵称", "UID", "等级", "职位"], content)
+    await botev.finish(outp_b64(img))

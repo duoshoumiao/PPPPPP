@@ -29,6 +29,41 @@ class PermissionLimitedException(Forbidden):
 class UserDisabledException(Forbidden):
     pass
 
+
+# 黎明界积分查询的通行证列名，以及其数值解析
+PASS_TICKET_COLUMN = "持有通行证"
+
+
+def _parse_pass_ticket(value) -> int:
+    """从「持有通行证」单元格取值解析出整数。
+
+    表格里的值是 "12/99" 这种格式（持有数/上限），
+    未解锁时是 "未解锁"，非数字一律当 0 处理。
+    """
+    if isinstance(value, int):
+        return value
+    if not isinstance(value, str):
+        return 0
+    head = value.split('/')[0].strip()
+    try:
+        return int(head)
+    except ValueError:
+        return 0
+
+
+def sort_by_pass_ticket(header: List, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按「持有通行证」数量从多到少排（多的在前）。
+
+    只在表头确实含该列时生效；其它模块的表格原样返回，不受影响。
+    数量相同时保持原有顺序（稳定排序），即账号名的字典序。
+    """
+    if not rows:
+        return rows
+    if PASS_TICKET_COLUMN not in (header or []):
+        return rows
+    # 稳定排序：key 取负数做降序，平局时保持原顺序
+    return sorted(rows, key=lambda row: -_parse_pass_ticket(row.get(PASS_TICKET_COLUMN)))
+
 @dataclass_json
 @dataclass
 class AccountData:
@@ -291,6 +326,8 @@ class AccountBatch(Account):
                     if x.table
                     for d in x.table.data
                 ]
+                # 黎明界积分查询：按「持有通行证」数量从多到少排
+                ret.table.data = sort_by_pass_ticket(ret.table.header, ret.table.data)
             else:
                 ret.table.header = ["昵称", "状态", "结果"]
                 ret.table.data = [
@@ -322,7 +359,7 @@ class AccountManager:
         self.readonly = readonly
         self._lck = AccountManager._user_locks.setdefault(self.root, Lock())
         
-        with open(self.root + '/secret', 'r') as f:
+        with open(self.root + '/secret', 'r', encoding='utf-8-sig') as f:
             self.secret: UserData = UserData.from_json(f.read())
             self.old_secret = deepcopy(self.secret)
 
@@ -353,7 +390,7 @@ class AccountManager:
         return self.load(account)
 
     def save_secret(self):
-        with open(self.root + '/secret', 'w') as f:
+        with open(self.root + '/secret', 'w', encoding='utf-8') as f:
             f.write(self.secret.to_json())
 
     def set_default_account(self, account: str):
@@ -519,7 +556,7 @@ class UserManager:
         if qid in self.qids():
             raise UserException('QQ号已存在')
         os.makedirs(self.qid_path(qid))
-        with open(self.qid_path(qid) + '/secret', 'w') as f:
+        with open(self.qid_path(qid) + '/secret', 'w', encoding='utf-8') as f:
             f.write(UserData(password=password).to_json())
         self.shift_old_accounts(qid)
         logger.info(f"Create user {qid}")

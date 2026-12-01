@@ -1393,7 +1393,49 @@ class pcrclient(apiclient):
         req.clan_id = self.data.clan
         req.remove_viewer_id = user
         return await self.request(req)
-    
+
+    async def clan_kick_member(self, target_viewer_id: int) -> Tuple[bool, str]:
+        """
+        将指定 viewer_id 移出当前账号所在公会（会长/有踢人权时可用）。
+
+        Args:
+            target_viewer_id: 被踢玩家的 viewer_id(pcrid)
+
+        Returns:
+            Tuple[bool, str]: (是否成功, 结果说明)
+        """
+        target_viewer_id = int(target_viewer_id)
+
+        if target_viewer_id == self.viewer_id:
+            return False, "不能将自己移出公会"
+
+        clan = await self.get_clan_info()
+        members = getattr(clan.clan, "members", None) or []
+        target = next((m for m in members if m.viewer_id == target_viewer_id), None)
+        if target is None:
+            return False, f"[{target_viewer_id}]不在当前公会中"
+
+        target_name = getattr(target, "name", "") or ""
+        await self.remove_member(target_viewer_id)
+        return True, f"已将[{target_name}]({target_viewer_id})移出公会"
+
+    async def get_clan_members(self) -> Tuple[str, List[Tuple[int, str, int, "eClanRole"]]]:
+        """
+        获取当前账号所在公会的成员列表。
+
+        Returns:
+            Tuple[str, List[Tuple[int, str, int, eClanRole]]]:
+                (公会名, [(viewer_id, 昵称, 等级, 职位role), ...])
+        """
+        clan = await self.get_clan_info()
+        info = clan.clan
+        clan_name = getattr(info.detail, "clan_name", "") if info.detail else ""
+        members = [
+            (m.viewer_id, m.name, m.level, m.role)
+            for m in (info.members or [])
+        ]
+        return clan_name, members
+
     async def invite_to_clan(self, user: int, msg: str = ''):
         req = ClanInviteRequest()
         req.invite_message = msg
