@@ -2103,6 +2103,7 @@ class database():
 
         return slot_candidates, equip_on_unit
 
+    @lazy_property
     def unit_ex_equipment_slot(self) -> Dict[int, UnitExEquipmentSlot]:
         with self.dbmgr.session() as db:
             return (
