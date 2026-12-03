@@ -8,7 +8,7 @@ from ..core.sdkclient import account, platform
 from .modulemgr import ModuleManager, TaskResult, ModuleResult, eResultStatus, TaskResultInfo, ModuleResultInfo, ResultInfo
 import os, re, shutil
 from typing import Any, Dict, Iterator, List, Tuple, Union
-from ..constants import CLAN_BATTLE_FORBID_PATH, CONFIG_PATH, OLD_CONFIG_PATH, RESULT_DIR, BSDK, CHANNEL_OPTION, SUPERUSER
+from ..constants import CACHE_DIR, CLAN_BATTLE_FORBID_PATH, CONFIG_PATH, OLD_CONFIG_PATH, RESULT_DIR, BSDK, CHANNEL_OPTION, SUPERUSER
 from asyncio import Lock
 import json
 from copy import deepcopy
@@ -206,6 +206,25 @@ class Account(ModuleManager):
     @property
     def id(self) -> str:
         return self._id
+
+    @property
+    def cache_id(self) -> str:
+        """模块缓存用：QQ + 别名，避免不同 QQ 的相同别名共用一个缓存文件"""
+        return hashlib.md5(f"{self.qq}_{self.alias}".encode('utf-8')).hexdigest()
+
+    def get_cache_path(self, key: str) -> str:
+        """返回按 QQ 隔离的模块缓存路径，首次使用时自动迁移旧版按别名命名的缓存"""
+        base = os.path.join(CACHE_DIR, "modules", key)
+        new_path = os.path.join(base, self.cache_id + ".json")
+        legacy_path = os.path.join(base, self._id + ".json")
+        if not os.path.exists(new_path) and os.path.exists(legacy_path):
+            try:
+                os.makedirs(base, exist_ok=True)
+                shutil.copy2(legacy_path, new_path)
+                logger.info(f"模块缓存已迁移: {legacy_path} -> {new_path}")
+            except Exception:
+                logger.exception(f"模块缓存迁移失败: {legacy_path} -> {new_path}")
+        return new_path
 
     def get_last_daily_clean(self) -> TaskResultInfo:
         daily_result = self.get_daily_result_list()

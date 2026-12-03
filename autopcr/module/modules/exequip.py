@@ -827,7 +827,7 @@ class save_ex_state(Module):
             raise SkipError("没有角色穿戴普通EX装备，无需保存")  
   
         self.save_cache("ex_state", state)  
-        self._log(f"共保存了{len(state)}个角色的{total_ex}件普通EX装备状态")  
+        self._log(f"共保存了{len(state)}个角色的{total_ex}件普通EX装备状态")
   
   
 @name('恢复ex状态')  
@@ -835,9 +835,9 @@ class save_ex_state(Module):
 @description('恢复之前保存的普通EX装备穿戴状态，需先执行保存ex状态。只处理有差异的部分，不会全部卸载。')  
 class restore_ex_state(Module):  
     async def do_task(self, client: pcrclient):  
-        from os.path import join, exists  
+        from os.path import exists  
         import json  
-        save_cache_path = join(CACHE_DIR, "modules", "save_ex_state", self._parent.id + ".json")  
+        save_cache_path = self._parent.get_cache_path("save_ex_state")  
         if not exists(save_cache_path):  
             raise AbortError("未找到保存的EX状态，请先执行「#保存ex状态」")  
         with open(save_cache_path, "r") as f:  

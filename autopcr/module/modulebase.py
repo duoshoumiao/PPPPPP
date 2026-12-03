@@ -154,7 +154,7 @@ class Module:
         self.table: ResultTable = ResultTable()
 
         from os.path import join
-        self.cache_path: str = join(CACHE_DIR, "modules", self.key, self._parent.id + ".json")
+        self.cache_path: str = self._parent.get_cache_path(self.key)
         self.cache_ready = False
         self._cache = {}
 
