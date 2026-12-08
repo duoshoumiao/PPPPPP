@@ -1,12 +1,15 @@
 from typing import List, Set
 from .cron import CronModule  
-from ...util.pcr_data import get_id_from_name
+from ...util.pcr_data import get_id_from_name, CHARA_NAME
 from ...util.ilp_solver import memory_use_average
 import time
+import os
+import asyncio
 from ...model.common import ChangeRarityUnit, DeckListData, GachaBonusResult, GachaPointInfo, GrandArenaHistoryDetailInfo, GrandArenaHistoryInfo, GrandArenaSearchOpponent, ProfileUserInfo, RankingSearchOpponent, RedeemUnitInfo, RedeemUnitSlotInfo, UnitData, UnitDataLight, VersusResult, VersusResultDetail
 from ...model.responses import GachaIndexResponse, PsyTopResponse
 from ...db.models import GachaExchangeLineup
-from ...model.custom import ArenaQueryResult, ArenaQueryType, GachaReward, ItemType, eRedeemUnitUnlockCondition
+from ...model.custom import ArenaQueryResult, ArenaQueryType, ArenaQueryUnit, GachaReward, ItemType, eRedeemUnitUnlockCondition
+from ...util import aiorequests
 from ..modulebase import *
 from ..config import *
 from ...core.pcrclient import pcrclient
@@ -682,6 +685,167 @@ class Arena(Module):
         msg = [f"#一键编队 5 1", defend_str, attack_str]  
         self._log('\n'.join(msg))
 
+# ---------------------------------------------------------------- 竞技场建议（本地模拟 Web 服务）
+# 回刺时先调用「竞技场建议」拿到进攻队，再自动填入游戏；
+# 服务不可用/没有可用阵容时退回原作业网查询。
+_ARENA_WEB = os.environ.get('ARENA_WEB', 'http://139.199.14.99:8765').rstrip('/')
+_ARENA_PASS = os.environ.get('ARENA_PASS', 'pcr2026')
+_ARENA_LEVEL = os.environ.get('ARENA_SUGGEST_LEVEL', 'quick')
+_ARENA_TIMEOUT = int(os.environ.get('ARENA_TIMEOUT', '240'))
+_ARENA_MIN_WIN = int(os.environ.get('ARENA_MIN_WIN_RATE', '90')) / 100.0
+_arena_login_cache = {'token': '', 'ts': 0.0}
+_arena_login_lock = asyncio.Lock()
+
+
+def _official_unit_name(unit_id: int) -> str:
+    names = CHARA_NAME.get(unit_id // 100)
+    return names[0] if names else db.get_unit_name(unit_id)
+
+
+def _arena_team_text(units: List[int]) -> str:
+    return ' '.join(_official_unit_name(u) for u in units)
+
+
+def _arena_parse_units(name_text) -> List[int]:
+    """把 Web 返回的中文角色名串转成 6 位 unit_id 列表，认不全就返回空。"""
+    text = str(name_text or '')
+    for sep in ('，', ',', '、', '|', '｜', '/', '；', ';'):
+        text = text.replace(sep, ' ')
+    units = []
+    for name in text.split():
+        cid = get_id_from_name(name)
+        if not cid and name[:1].isdigit():
+            cid = get_id_from_name(name[1:])
+        if not cid:
+            return []
+        units.append(cid * 100 + 1)
+    if len(units) != 5 or len(set(units)) != 5:
+        return []
+    return units
+
+
+def _arena_make_result(units: List[int], win=0, lose=0) -> ArenaQueryResult:
+    ret = ArenaQueryResult(up=int(win or 0), down=int(lose or 0))
+    ret.atk = [ArenaQueryUnit(id=u, equip=False, star=5) for u in units]
+    return ret
+
+
+async def _arena_login(force=False):
+    async with _arena_login_lock:
+        if not force and _arena_login_cache['token'] and time.time() - _arena_login_cache['ts'] < 6 * 3600:
+            return _arena_login_cache['token']
+        try:
+            resp = await aiorequests.post(_ARENA_WEB + '/api/login',
+                                          json={'password': _ARENA_PASS}, timeout=20)
+            j = await resp.json()
+        except Exception:
+            return None
+        if isinstance(j, dict) and j.get('ok') and j.get('token'):
+            _arena_login_cache['token'] = j['token']
+            _arena_login_cache['ts'] = time.time()
+            return j['token']
+        return None
+
+
+async def _arena_request(path, payload=None, params=None, timeout=30):
+    token = await _arena_login()
+    if not token:
+        return None, {'error': '连不上竞技场服务（%s）' % _ARENA_WEB}
+    try:
+        if payload is None:
+            resp = await aiorequests.get(_ARENA_WEB + path, params=params,
+                                         headers={'X-Token': token}, timeout=timeout)
+        else:
+            resp = await aiorequests.post(_ARENA_WEB + path, json=payload,
+                                          headers={'X-Token': token}, timeout=timeout)
+        if resp.status_code == 401:
+            token = await _arena_login(force=True)
+            if token:
+                if payload is None:
+                    resp = await aiorequests.get(_ARENA_WEB + path, params=params,
+                                                 headers={'X-Token': token}, timeout=timeout)
+                else:
+                    resp = await aiorequests.post(_ARENA_WEB + path, json=payload,
+                                                  headers={'X-Token': token}, timeout=timeout)
+        return resp.status_code, await resp.json()
+    except Exception as e:
+        return None, {'error': '%s: %s' % (type(e).__name__, e)}
+
+
+async def _arena_wait_task(task_id, deadline):
+    since = 0
+    last = None
+    end = time.time() + deadline
+    while time.time() < end:
+        await asyncio.sleep(1.5)
+        st, s = await _arena_request('/api/task/%s' % task_id, params={'since': since}, timeout=30)
+        if st != 200 or not isinstance(s, dict):
+            continue
+        since = s.get('log_count', since)
+        last = s
+        if s.get('state') in ('done', 'error', 'cancelled'):
+            return s, None
+    return last, '超时（%ds）' % deadline
+
+
+async def _arena_suggest_single(defend: List[int]) -> List[ArenaQueryResult]:
+    st, j = await _arena_request('/api/suggest',
+                                 {'def': _arena_team_text(defend), 'level': _ARENA_LEVEL}, timeout=30)
+    if st != 200 or not isinstance(j, dict) or not j.get('task_id'):
+        return []
+    snap, err = await _arena_wait_task(j['task_id'], _ARENA_TIMEOUT)
+    if err or not snap or snap.get('state') != 'done':
+        return []
+    result = snap.get('result') or {}
+    teams = []
+    for x in (result.get('suggestions') or [])[:5]:
+        units = _arena_parse_units(x.get('atk_names'))
+        if units:
+            teams.append(_arena_make_result(units, x.get('win'), x.get('lose')))
+    return teams
+
+
+async def _arena_suggest_multi(defend: List[List[int]]) -> List[ArenaQueryResult]:
+    n = len(defend)
+    if n not in (2, 3):
+        return None
+    path = '/api/suggest_3v3' if n == 3 else '/api/suggest_nc'
+    payload = {
+        'def': '\n'.join(_arena_team_text(team) for team in defend),
+        'level': _ARENA_LEVEL,
+        'min_win_rate': _ARENA_MIN_WIN,
+    }
+    st, j = await _arena_request(path, payload, timeout=30)
+    if st != 200 or not isinstance(j, dict) or not j.get('task_id'):
+        return None
+    snap, err = await _arena_wait_task(j['task_id'], _ARENA_TIMEOUT + 90)
+    if err or not snap or snap.get('state') != 'done':
+        return None
+    result = snap.get('result') or {}
+    rows = result.get('teams') or []
+    if len(rows) < n:
+        return None
+
+    def key(ids):
+        return tuple(sorted(ids))
+
+    by_def = {}
+    for row in rows:
+        dids = _arena_parse_units(row.get('def_names'))
+        aids = _arena_parse_units(row.get('atk_names'))
+        if dids and aids:
+            by_def[key(dids)] = (aids, row)
+
+    combo = []
+    for team in defend:
+        hit = by_def.get(key(team))
+        if not hit:
+            return None
+        aids, row = hit
+        combo.append(_arena_make_result(aids, row.get('win'), row.get('lose')))
+    return combo
+
+
 @description('查询jjc回刺阵容，并自动设置进攻队伍，对手排名=0则查找对战纪录第一条刺人的，<0则查找对战纪录，-1表示第一条，-2表示第二条，以此类推')
 @name('jjc回刺查询')
 @default(True)
@@ -760,6 +924,16 @@ class jjc_back(Arena):
         return [unit.id for unit in history_detail.vs_user_arena_deck]
 
     async def get_attack_team(self, defen: List[int]) -> List[ArenaQueryResult]:
+        try:
+            teams = await _arena_suggest_single(defen)
+        except Exception as e:
+            self._warn(f"竞技场建议调用失败：{e}")
+            teams = []
+        teams = [t for t in teams if all(unit.id in self.available_unit for unit in t.atk)]
+        if teams:
+            self._log(f"竞技场建议给出 {len(teams)} 支进攻队")
+            return teams
+        self._warn("竞技场建议没有可用阵容，回退作业网查询")
         return await ArenaQuery.get_attack(self.available_unit, defen)
 
 @description('查询pjjc回刺阵容，并自动设置进攻队伍，对手排名=0则查找对战纪录第一条刺人的，<0则查找对战纪录，-1表示第一条，-2表示第二条，以此类推')
@@ -870,6 +1044,15 @@ class pjjc_back(Arena):
         return ret
 
     async def get_attack_team(self, defen: List[List[int]]) -> List[List[ArenaQueryResult]]:
+        try:
+            combo = await _arena_suggest_multi(defen)
+        except Exception as e:
+            self._warn(f"竞技场建议调用失败：{e}")
+            combo = None
+        if combo and all(all(unit.id in self.available_unit for unit in team.atk) for team in combo):
+            self._log("竞技场建议给出 1 组无冲突进攻队")
+            return [combo]
+        self._warn("竞技场建议没有可用阵容，回退作业网查询")
         return await ArenaQuery.get_multi_attack(self.available_unit, defen)
 
 class ArenaInfo(Module):
