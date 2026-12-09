@@ -694,6 +694,7 @@ _ARENA_WEB = os.environ.get('ARENA_WEB', 'http://139.199.14.99:8765').rstrip('/'
 _ARENA_PASS = os.environ.get('ARENA_PASS', 'pcr2026')
 _ARENA_LEVEL = os.environ.get('ARENA_SUGGEST_LEVEL', 'quick')
 _ARENA_TIMEOUT = int(os.environ.get('ARENA_TIMEOUT', '240'))
+_ARENA_WANT = int(os.environ.get('ARENA_SUGGEST_WANT', '5'))
 _ARENA_MIN_WIN = int(os.environ.get('ARENA_MIN_WIN_RATE', '90')) / 100.0
 _arena_login_cache = {'token': '', 'ts': 0.0}
 _arena_login_lock = asyncio.Lock()
@@ -854,21 +855,27 @@ async def _arena_wait_task(task_id, deadline):
     return last, '超时（%ds）' % deadline
 
 
-async def _arena_suggest_single(defend: List[int], exclude_units=None) -> List[ArenaQueryResult]:
-    """拿单队建议。「排除角色」既发给服务端，也在本地再滤一遍兜底。"""
+async def _arena_suggest_single(defend: List[int], exclude_units=None, want=None) -> List[ArenaQueryResult]:
+    """拿单队建议。「排除角色」既发给服务端，也在本地再滤一遍兜底。
+
+    want = 想要几个备选作业，会一起发给服务端（服务端默认只算 2 个）。
+    """
     ex = set(exclude_units or ())
-    payload = {'def': _arena_team_text(defend), 'level': _ARENA_LEVEL}
+    want = int(want or 0) or _ARENA_WANT
+    payload = {'def': _arena_team_text(defend), 'level': _ARENA_LEVEL, 'want': want,
+               'target_win_count': want}  # target_win_count 兼容旧服务端
     if ex:
         payload['exclude'] = ' '.join(str(u) for u in sorted(ex))
     st, j = await _arena_request('/api/suggest', payload, timeout=30)
     if st != 200 or not isinstance(j, dict) or not j.get('task_id'):
         return []
-    snap, err = await _arena_wait_task(j['task_id'], _ARENA_TIMEOUT)
+    # 备选越多模拟越慢，等待时间按 want 放宽
+    snap, err = await _arena_wait_task(j['task_id'], _ARENA_TIMEOUT + max(0, want - 2) * 60)
     if err or not snap or snap.get('state') != 'done':
         return []
     result = snap.get('result') or {}
     teams = []
-    for x in (result.get('suggestions') or [])[:5]:
+    for x in (result.get('suggestions') or [])[:want]:
         units = _arena_parse_units(x.get('atk_names'))
         if units and not (set(units) & ex):
             teams.append(_arena_make_result(units, x.get('win'), x.get('lose')))
@@ -927,6 +934,7 @@ async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None) -> L
 @inttype("opponent_jjc_rank", "对手排名", -1, [i for i in range(-20, 101)])
 @texttype("jjc_exclude_units", "排除角色（不参与组队，角色名/ID 空格分隔，留空不排除）", "")
 @booltype("jjc_exclude_missing", "自动排除没有的角色（按查缺角色缓存）", True)
+@inttype("jjc_suggest_want", "备选作业数", 5, [i for i in range(1, 11)])
 class jjc_back(Arena):
 
     def target_rank(self) -> int:
@@ -1002,16 +1010,21 @@ class jjc_back(Arena):
     async def get_attack_team(self, defen: List[int]) -> List[ArenaQueryResult]:
         # 排除角色：手填配置 + 自动排除 box 里没有的角色（查缺角色同源数据）
         exclude = _arena_exclude_all(self, "jjc_exclude_units", "jjc_exclude_missing")
+        want = int(self.get_config("jjc_suggest_want") or _ARENA_WANT)
         try:
-            teams = await _arena_suggest_single(defen, exclude)
+            teams = await _arena_suggest_single(defen, exclude, want)
         except Exception as e:
             self._warn(f"竞技场建议调用失败：{e}")
             teams = []
+        raw = len(teams)
         teams = [t for t in teams
                  if all(unit.id in self.available_unit for unit in t.atk)
                  and not (set(unit.id for unit in t.atk) & exclude)]
         if teams:
-            self._log(f"竞技场建议给出 {len(teams)} 支进攻队")
+            msg = f"竞技场建议给出 {len(teams)} 支进攻队"
+            if len(teams) < raw:
+                msg += f"（服务端返回 {raw} 支，滤掉 {raw - len(teams)} 支：角色没练到 R7 或被排除）"
+            self._log(msg)
             return teams
         self._warn("竞技场建议没有可用阵容，回退作业网查询")
         fallback = await ArenaQuery.get_attack(self.available_unit, defen)
