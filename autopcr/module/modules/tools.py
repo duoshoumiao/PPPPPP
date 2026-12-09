@@ -663,6 +663,8 @@ class Arena(Module):
 
     async def do_task(self, client: pcrclient):  
         self.available_unit: Set[int] = set(unit_id for unit_id in client.data.unit if client.data.unit[unit_id].promotion_level >= 7)  
+        # box 缓存里拥有的角色（6 位 unitId），「查缺角色」就是拿它和图鉴全集做差
+        self.box_units: Set[int] = set(unit_id * 100 + 1 if unit_id < 100000 else unit_id for unit_id in client.data.unit)  
      
         defend = await self.get_defend(client)  
         attack = await self.get_attack_team(defend)  
@@ -757,6 +759,35 @@ def _arena_module_exclude(module, key: str) -> Set[int]:
     if units:
         module._log(f"排除角色：{'、'.join(db.get_unit_name(u) for u in units)}")
     return set(units)
+
+
+def _arena_box_exclude(module) -> Set[int]:
+    """按「查缺角色」那份数据自动排：图鉴全集 - box 缓存里已拥有的角色。
+
+    数据和「查缺角色」同源（db.unlock_unit_condition 与 client.data.unit），
+    所以不需要用户手填排除名单，box 里没有的角色直接不进组队。
+    """
+    box = set(getattr(module, 'box_units', None) or ())
+    if not box:
+        module._warn("没有 box 缓存，跳过自动排除（先跑一次 #刷新box）")
+        return set()
+    all_units = set(db.unlock_unit_condition.keys())
+    if all_units and max(all_units) < 100000:
+        all_units = set(u * 100 + 1 for u in all_units)
+    missing = all_units - box
+    if missing:
+        names = [db.get_unit_name(u) for u in sorted(missing)]
+        head = '、'.join(names[:20]) + ('…' if len(names) > 20 else '')
+        module._log(f"按查缺角色自动排除 {len(missing)} 个还没有的角色：{head}")
+    return missing
+
+
+def _arena_exclude_all(module, key: str, missing_key: str) -> Set[int]:
+    """最终排除名单 = 账号配置里手填的「排除角色」+ 自动排除的「查缺角色」。"""
+    exclude = _arena_module_exclude(module, key)
+    if module.get_config(missing_key):
+        exclude |= _arena_box_exclude(module)
+    return exclude
 
 
 def _arena_make_result(units: List[int], win=0, lose=0) -> ArenaQueryResult:
@@ -895,6 +926,7 @@ async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None) -> L
 @inttype("opponent_jjc_attack_team_id", "选择阵容", 1, [i for i in range(1, 10)])
 @inttype("opponent_jjc_rank", "对手排名", -1, [i for i in range(-20, 101)])
 @texttype("jjc_exclude_units", "排除角色（不参与组队，角色名/ID 空格分隔，留空不排除）", "")
+@booltype("jjc_exclude_missing", "自动排除没有的角色（按查缺角色缓存）", True)
 class jjc_back(Arena):
 
     def target_rank(self) -> int:
@@ -968,8 +1000,8 @@ class jjc_back(Arena):
         return [unit.id for unit in history_detail.vs_user_arena_deck]
 
     async def get_attack_team(self, defen: List[int]) -> List[ArenaQueryResult]:
-        # 排除角色：自己没练/不想用的角色不进进攻队（配置项 jjc_exclude_units）
-        exclude = _arena_module_exclude(self, "jjc_exclude_units")
+        # 排除角色：手填配置 + 自动排除 box 里没有的角色（查缺角色同源数据）
+        exclude = _arena_exclude_all(self, "jjc_exclude_units", "jjc_exclude_missing")
         try:
             teams = await _arena_suggest_single(defen, exclude)
         except Exception as e:
@@ -991,6 +1023,7 @@ class jjc_back(Arena):
 @inttype("opponent_pjjc_attack_team_id", "选择阵容", 1, [i for i in range(1, 10)])
 @inttype("opponent_pjjc_rank", "对手排名", -1, [i for i in range(-20, 101)])
 @texttype("pjjc_exclude_units", "排除角色（不参与组队，角色名/ID 空格分隔，留空不排除）", "")
+@booltype("pjjc_exclude_missing", "自动排除没有的角色（按查缺角色缓存）", True)
 class pjjc_back(Arena):
     def target_rank(self) -> int:
         return self.get_config("opponent_pjjc_rank")
@@ -1094,8 +1127,8 @@ class pjjc_back(Arena):
         return ret
 
     async def get_attack_team(self, defen: List[List[int]]) -> List[List[ArenaQueryResult]]:
-        # 排除角色：自己没练/不想用的角色不进进攻队（配置项 pjjc_exclude_units）
-        exclude = _arena_module_exclude(self, "pjjc_exclude_units")
+        # 排除角色：手填配置 + 自动排除 box 里没有的角色（查缺角色同源数据）
+        exclude = _arena_exclude_all(self, "pjjc_exclude_units", "pjjc_exclude_missing")
         try:
             combo = await _arena_suggest_multi(defen, exclude)
         except Exception as e:
