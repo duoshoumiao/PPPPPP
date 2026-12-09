@@ -921,8 +921,14 @@ def _arena_build_loadout(client) -> Optional[dict]:
                 pass
             # rank = EX 强化等级（0~5）
             lv = int(getattr(info, 'rank', 0) or 0)
+            # 稀有度：5=彩 4=粉 3=金 2=银 1=铜（服务端优先用彩装，不够再退粉装）
+            try:
+                rarity = int(db.ex_equipment_data[eid].rarity or 5)
+            except Exception:
+                rarity = 5
             ex_list.append({'serial': int(serial), 'id': eid,
-                            'lv': lv if lv > 0 else 5})
+                            'lv': lv if lv > 0 else 5,
+                            'r': rarity})
         except Exception:
             continue
 
@@ -1028,6 +1034,7 @@ async def _arena_apply_ex(module, teams_units, client) -> Tuple[bool, str]:
     units = getattr(data, 'unit', None) or {}
 
     inv, eid_of = {}, {}
+    inv_cat, inv_rar = {}, {}
     # 会战 EX 槽 / 会战限制的那几件不能当普通 EX 穿，直接排除
     cb_used = set()
     for unit in units.values():
@@ -1052,6 +1059,11 @@ async def _arena_apply_ex(module, teams_units, client) -> Tuple[bool, str]:
                 pass
             inv.setdefault(eid, []).append((int(getattr(info, 'rank', 0) or 0), int(serial)))
             eid_of[int(serial)] = eid
+            try:
+                inv_cat[eid] = int(db.ex_equipment_data[eid].category or 0)
+                inv_rar[eid] = int(db.ex_equipment_data[eid].rarity or 5)
+            except Exception:
+                pass
         except Exception:
             continue
 
@@ -1091,6 +1103,19 @@ async def _arena_apply_ex(module, teams_units, client) -> Tuple[bool, str]:
                     skipped.append(f"{db.get_unit_name(uid)}槽{slot}部位不符")
                     continue
                 cands = [(r, s) for r, s in inv.get(eid, []) if s not in used]
+                if not cands and real_cat:
+                    # 这一件没货、或者同一件已经被队友穿走 → 退到同类别里最好的一件
+                    # （彩装优先，其次强化等级），别让这一槽空着
+                    fall = []
+                    for e2, lst in inv.items():
+                        if inv_cat.get(e2) != real_cat:
+                            continue
+                        for r2, s2 in lst:
+                            if s2 not in used:
+                                fall.append((inv_rar.get(e2, 5), r2, s2))
+                    if fall:
+                        fall.sort(key=lambda x: (-x[0], -x[1], x[2]))
+                        cands = [(fall[0][1], fall[0][2])]
                 if not cands:
                     skipped.append(f"{db.get_unit_name(uid)}槽{slot}没库存")
                     continue
