@@ -282,7 +282,7 @@ class simple_demand_sweep_base(Module):
 @singlechoice('hard_sweep_gap_limit', "盈余阈值", 10, [0, 5, 10, 20])
 @conditional_not_execution("hard_sweep_not_run_time", [])
 @conditional_execution1("hard_sweep_run_time", ["h庆典"])
-@singlechoice('hard_sweep_consider_unit_order', "刷取顺序", "缺口少优先", ["缺口少优先", "缺口大优先"])
+@singlechoice('hard_sweep_consider_unit_order', "刷取顺序", "按专二顺序", ["按专二顺序", "缺口少优先", "缺口大优先"])
 @booltype('hard_sweep_consider_high_rarity_first', "三星角色优先", False)
 @description('根据记忆碎片缺口刷hard图，不包括外传，直到盈余超过阈值')
 @name('智能刷hard图')
@@ -296,11 +296,20 @@ class smart_hard_sweep(simple_demand_sweep_base):
         need_list = [(token, need) for token, need in need_list.items() if need > -gap_limit]
         if not need_list:
             raise SkipError("所有记忆碎片均已盈余")
-        reverse = -1 if self.get_config('hard_sweep_consider_unit_order') == '缺口大优先' else 1
+        order = self.get_config('hard_sweep_consider_unit_order')
+        reverse = -1 if order == '缺口大优先' else 1
+        by_very_hard = order == '按专二顺序'
         high_rarity_first = self.get_config('hard_sweep_consider_high_rarity_first')
-        need_list = sorted(need_list, key=lambda x: (
-            - db.unit_data[db.memory_to_unit[x[0][1]]].rarity * high_rarity_first, 
-            x[1] * reverse))
+
+        def key(item):
+            unit = db.memory_to_unit[item[0][1]]
+            rest = (- db.unit_data[unit].rarity * high_rarity_first, item[1] * reverse)
+            if by_very_hard:
+                # 先按「专二纯净碎片储备」的角色顺序，再按稀有度 / 缺口
+                return (very_hard_priority_key(unit),) + rest
+            return rest
+
+        need_list = sorted(need_list, key=key)
 
         return need_list
 
@@ -313,7 +322,7 @@ class smart_hard_sweep(simple_demand_sweep_base):
 @singlechoice('shiori_sweep_gap_limit', "盈余阈值", 10, [0, 5, 10, 20])
 @conditional_not_execution("shiori_sweep_not_run_time", ["n3", 'n4及以上'])
 @conditional_execution1("shiori_sweep_run_time", ["无庆典"])
-@singlechoice('shiori_sweep_consider_unit_order', "刷取顺序", "缺口少优先", ["缺口少优先", "缺口大优先"])
+@singlechoice('shiori_sweep_consider_unit_order', "刷取顺序", "按专二顺序", ["按专二顺序", "缺口少优先", "缺口大优先"])
 @booltype('shiori_sweep_only_consider_limit_unit', "仅限定角色", True)
 @description('根据记忆碎片缺口刷外传图，直到盈余超过阈值，仅限定角色指只考虑活动赠送角色，不考虑常驻角色')
 @name('智能刷外传图')
@@ -330,10 +339,19 @@ class smart_shiori_sweep(simple_demand_sweep_base):
         need_list = [(token, need) for token, need in need_list.items() if need > -gap_limit]
         if not need_list:
             raise SkipError("所有记忆碎片均已盈余")
-        reverse = -1 if self.get_config('shiori_sweep_consider_unit_order') == '缺口大优先' else 1
-        need_list = sorted(need_list, key=lambda x: (
-            - db.unit_data[db.memory_to_unit[x[0][1]]].rarity, 
-            x[1] * reverse))
+        order = self.get_config('shiori_sweep_consider_unit_order')
+        reverse = -1 if order == '缺口大优先' else 1
+        by_very_hard = order == '按专二顺序'
+
+        def key(item):
+            unit = db.memory_to_unit[item[0][1]]
+            rest = (- db.unit_data[unit].rarity, item[1] * reverse)
+            if by_very_hard:
+                # 先按「专二纯净碎片储备」的角色顺序，再按稀有度 / 缺口
+                return (very_hard_priority_key(unit),) + rest
+            return rest
+
+        need_list = sorted(need_list, key=key)
 
         return need_list
 
@@ -414,6 +432,15 @@ unique_equip_2_pure_memory_id = [
         119201, # 圣诞奶牛
         119301, # 圣诞妹弓
 ]
+# 「专二纯净碎片储备」的角色顺序 = 全局刷取优先级表，智能刷图按这张表排先后
+very_hard_priority_rank = {unit: i for i, unit in enumerate(unique_equip_2_pure_memory_id)}
+
+
+def very_hard_priority_key(unit_id: int) -> int:
+    """角色在刷取优先级表里的位置，越靠前越优先；不在表里的排到最后。"""
+    return very_hard_priority_rank.get(unit_id, len(very_hard_priority_rank))
+
+
 @conditional_execution1("very_hard_sweep_run_time", ["vh庆典"])
 @description('储备专二需求的150碎片' + ','.join(db.get_unit_name(unit_id) for unit_id in unique_equip_2_pure_memory_id))
 @name('专二纯净碎片储备')
