@@ -1,4 +1,4 @@
-from typing import List, Set
+from typing import List, Set, Tuple
 from .cron import CronModule  
 from ...util.pcr_data import get_id_from_name, CHARA_NAME
 from ...util.ilp_solver import memory_use_average
@@ -724,6 +724,41 @@ def _arena_parse_units(name_text) -> List[int]:
     return units
 
 
+def _arena_parse_exclude(text) -> Tuple[List[int], List[str]]:
+    """解析「排除角色」：角色名 / 4 位短 id / 6 位 unitId，任意个数。
+
+    返回 (6 位 unitId 列表, 认不出的名字列表)。空格、逗号、换行、| 都能分隔。
+    """
+    units: List[int] = []
+    unknown: List[str] = []
+    text = str(text or '')
+    for sep in ('，', ',', '、', '|', '｜', '/', '；', ';', '\n', '\r', '\t'):
+        text = text.replace(sep, ' ')
+    for name in text.split():
+        if name.isdigit():
+            n = int(name)
+            cid = n // 100 if n > 99999 else n
+        else:
+            cid = get_id_from_name(name)
+        if not cid or not (1000 < cid < 1900):
+            unknown.append(name)
+            continue
+        u = cid * 100 + 1
+        if u not in units:
+            units.append(u)
+    return units, unknown
+
+
+def _arena_module_exclude(module, key: str) -> Set[int]:
+    """读模块配置里的排除名单，顺手写日志（认不出的名字给个警告）。"""
+    units, unknown = _arena_parse_exclude(module.get_config(key))
+    if unknown:
+        module._warn(f"排除角色里有认不出的名字：{'、'.join(unknown)}")
+    if units:
+        module._log(f"排除角色：{'、'.join(db.get_unit_name(u) for u in units)}")
+    return set(units)
+
+
 def _arena_make_result(units: List[int], win=0, lose=0) -> ArenaQueryResult:
     ret = ArenaQueryResult(up=int(win or 0), down=int(lose or 0))
     ret.atk = [ArenaQueryUnit(id=u, equip=False, star=5) for u in units]
@@ -788,9 +823,13 @@ async def _arena_wait_task(task_id, deadline):
     return last, '超时（%ds）' % deadline
 
 
-async def _arena_suggest_single(defend: List[int]) -> List[ArenaQueryResult]:
-    st, j = await _arena_request('/api/suggest',
-                                 {'def': _arena_team_text(defend), 'level': _ARENA_LEVEL}, timeout=30)
+async def _arena_suggest_single(defend: List[int], exclude_units=None) -> List[ArenaQueryResult]:
+    """拿单队建议。「排除角色」既发给服务端，也在本地再滤一遍兜底。"""
+    ex = set(exclude_units or ())
+    payload = {'def': _arena_team_text(defend), 'level': _ARENA_LEVEL}
+    if ex:
+        payload['exclude'] = ' '.join(str(u) for u in sorted(ex))
+    st, j = await _arena_request('/api/suggest', payload, timeout=30)
     if st != 200 or not isinstance(j, dict) or not j.get('task_id'):
         return []
     snap, err = await _arena_wait_task(j['task_id'], _ARENA_TIMEOUT)
@@ -800,21 +839,24 @@ async def _arena_suggest_single(defend: List[int]) -> List[ArenaQueryResult]:
     teams = []
     for x in (result.get('suggestions') or [])[:5]:
         units = _arena_parse_units(x.get('atk_names'))
-        if units:
+        if units and not (set(units) & ex):
             teams.append(_arena_make_result(units, x.get('win'), x.get('lose')))
     return teams
 
 
-async def _arena_suggest_multi(defend: List[List[int]]) -> List[ArenaQueryResult]:
+async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None) -> List[ArenaQueryResult]:
     n = len(defend)
     if n not in (2, 3):
         return None
+    ex = set(exclude_units or ())
     path = '/api/suggest_3v3' if n == 3 else '/api/suggest_nc'
     payload = {
         'def': '\n'.join(_arena_team_text(team) for team in defend),
         'level': _ARENA_LEVEL,
         'min_win_rate': _ARENA_MIN_WIN,
     }
+    if ex:
+        payload['exclude'] = ' '.join(str(u) for u in sorted(ex))
     st, j = await _arena_request(path, payload, timeout=30)
     if st != 200 or not isinstance(j, dict) or not j.get('task_id'):
         return None
@@ -833,7 +875,8 @@ async def _arena_suggest_multi(defend: List[List[int]]) -> List[ArenaQueryResult
     for row in rows:
         dids = _arena_parse_units(row.get('def_names'))
         aids = _arena_parse_units(row.get('atk_names'))
-        if dids and aids:
+        # 进攻队里含排除角色的整行丢掉（老服务端不认识 exclude 的兜底）
+        if dids and aids and not (set(aids) & ex):
             by_def[key(dids)] = (aids, row)
 
     combo = []
@@ -851,6 +894,7 @@ async def _arena_suggest_multi(defend: List[List[int]]) -> List[ArenaQueryResult
 @default(True)
 @inttype("opponent_jjc_attack_team_id", "选择阵容", 1, [i for i in range(1, 10)])
 @inttype("opponent_jjc_rank", "对手排名", -1, [i for i in range(-20, 101)])
+@texttype("jjc_exclude_units", "排除角色（不参与组队，角色名/ID 空格分隔，留空不排除）", "")
 class jjc_back(Arena):
 
     def target_rank(self) -> int:
@@ -924,23 +968,29 @@ class jjc_back(Arena):
         return [unit.id for unit in history_detail.vs_user_arena_deck]
 
     async def get_attack_team(self, defen: List[int]) -> List[ArenaQueryResult]:
+        # 排除角色：自己没练/不想用的角色不进进攻队（配置项 jjc_exclude_units）
+        exclude = _arena_module_exclude(self, "jjc_exclude_units")
         try:
-            teams = await _arena_suggest_single(defen)
+            teams = await _arena_suggest_single(defen, exclude)
         except Exception as e:
             self._warn(f"竞技场建议调用失败：{e}")
             teams = []
-        teams = [t for t in teams if all(unit.id in self.available_unit for unit in t.atk)]
+        teams = [t for t in teams
+                 if all(unit.id in self.available_unit for unit in t.atk)
+                 and not (set(unit.id for unit in t.atk) & exclude)]
         if teams:
             self._log(f"竞技场建议给出 {len(teams)} 支进攻队")
             return teams
         self._warn("竞技场建议没有可用阵容，回退作业网查询")
-        return await ArenaQuery.get_attack(self.available_unit, defen)
+        fallback = await ArenaQuery.get_attack(self.available_unit, defen)
+        return [t for t in fallback if not (set(u.id for u in t.atk) & exclude)]
 
 @description('查询pjjc回刺阵容，并自动设置进攻队伍，对手排名=0则查找对战纪录第一条刺人的，<0则查找对战纪录，-1表示第一条，-2表示第二条，以此类推')
 @name('pjjc回刺查询')
 @default(True)
 @inttype("opponent_pjjc_attack_team_id", "选择阵容", 1, [i for i in range(1, 10)])
 @inttype("opponent_pjjc_rank", "对手排名", -1, [i for i in range(-20, 101)])
+@texttype("pjjc_exclude_units", "排除角色（不参与组队，角色名/ID 空格分隔，留空不排除）", "")
 class pjjc_back(Arena):
     def target_rank(self) -> int:
         return self.get_config("opponent_pjjc_rank")
@@ -1044,16 +1094,22 @@ class pjjc_back(Arena):
         return ret
 
     async def get_attack_team(self, defen: List[List[int]]) -> List[List[ArenaQueryResult]]:
+        # 排除角色：自己没练/不想用的角色不进进攻队（配置项 pjjc_exclude_units）
+        exclude = _arena_module_exclude(self, "pjjc_exclude_units")
         try:
-            combo = await _arena_suggest_multi(defen)
+            combo = await _arena_suggest_multi(defen, exclude)
         except Exception as e:
             self._warn(f"竞技场建议调用失败：{e}")
             combo = None
-        if combo and all(all(unit.id in self.available_unit for unit in team.atk) for team in combo):
+        if combo and all(all(unit.id in self.available_unit for unit in team.atk)
+                         and not (set(u.id for u in team.atk) & exclude)
+                         for team in combo):
             self._log("竞技场建议给出 1 组无冲突进攻队")
             return [combo]
         self._warn("竞技场建议没有可用阵容，回退作业网查询")
-        return await ArenaQuery.get_multi_attack(self.available_unit, defen)
+        fallback = await ArenaQuery.get_multi_attack(self.available_unit, defen)
+        return [combo_ for combo_ in fallback
+                if not any(set(u.id for u in team.atk) & exclude for team in combo_)]
 
 class ArenaInfo(Module):
 
