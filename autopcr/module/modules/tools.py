@@ -5,7 +5,7 @@ from ...util.ilp_solver import memory_use_average
 import time
 import os
 import asyncio
-from ...model.common import ChangeRarityUnit, DeckListData, GachaBonusResult, GachaPointInfo, GrandArenaHistoryDetailInfo, GrandArenaHistoryInfo, GrandArenaSearchOpponent, ProfileUserInfo, RankingSearchOpponent, RedeemUnitInfo, RedeemUnitSlotInfo, UnitData, UnitDataLight, VersusResult, VersusResultDetail
+from ...model.common import ChangeRarityUnit, DeckListData, ExtraEquipChangeSlot, ExtraEquipChangeUnit, GachaBonusResult, GachaPointInfo, GrandArenaHistoryDetailInfo, GrandArenaHistoryInfo, GrandArenaSearchOpponent, ProfileUserInfo, RankingSearchOpponent, RedeemUnitInfo, RedeemUnitSlotInfo, UnitData, UnitDataLight, VersusResult, VersusResultDetail
 from ...model.responses import GachaIndexResponse, PsyTopResponse
 from ...db.models import GachaExchangeLineup
 from ...model.custom import ArenaQueryResult, ArenaQueryType, ArenaQueryUnit, GachaReward, ItemType, eRedeemUnitUnlockCondition
@@ -604,7 +604,7 @@ class Arena(Module):
     async def get_defend_from_histroy_detail(self, history_detail: Union[VersusResultDetail, GrandArenaHistoryDetailInfo]) -> Union[List[List[int]], List[int]]: ...
 
 
-    async def get_attack_team(self, defen: Union[List[List[int]], List[int]]) -> Union[List[List[ArenaQueryResult]], List[ArenaQueryResult]]: ...
+    async def get_attack_team(self, defen: Union[List[List[int]], List[int]], client=None) -> Union[List[List[ArenaQueryResult]], List[ArenaQueryResult]]: ...
 
     async def get_defend(self, client: pcrclient) -> Union[List[List[int]], List[int]]:
         target_rank: int = self.target_rank()
@@ -667,7 +667,7 @@ class Arena(Module):
         self.box_units: Set[int] = set(unit_id * 100 + 1 if unit_id < 100000 else unit_id for unit_id in client.data.unit)  
      
         defend = await self.get_defend(client)  
-        attack = await self.get_attack_team(defend)  
+        attack = await self.get_attack_team(defend, client)  
      
         defend_str = self.present_defend(defend)  
      
@@ -783,6 +783,429 @@ def _arena_box_exclude(module) -> Set[int]:
     return missing
 
 
+# ---------------------------------------------------------------- 真实练度
+# 回刺时把「自己的练度」发给竞技场服务，让它在模拟里当进攻方用真实数据，
+# 而不是双方都按满配。字段名跟引擎（摸轴器）认的那套对齐：
+#   level/rarity/rank/equip[6]/skill[4]/ueq/ueq2
+# 服务端会再夹一次合法区间，发错值最多被忽略，不会把模拟搞崩。
+
+def _arena_unit_loadout(unit) -> dict:
+    """单个角色 → 引擎认的练度字段。"""
+    def _skill_level(lst, idx=0):
+        try:
+            return int(lst[idx].skill_level or 1)
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return 1
+
+    equip = []
+    slots = list(getattr(unit, 'equip_slot', None) or [])
+    for i in range(6):
+        slot = slots[i] if i < len(slots) else None
+        if slot is not None and getattr(slot, 'id', None):
+            equip.append(int(getattr(slot, 'enhancement_level', 0) or 0))
+        else:
+            equip.append(-1)
+
+    skills = [
+        _skill_level(unit.union_burst),
+        _skill_level(unit.main_skill, 0),
+        _skill_level(unit.main_skill, 1),
+        _skill_level(unit.ex_skill),
+    ]
+
+    def _ueq_level(idx: int) -> int:
+        """专武等级（不是强化 rank）：没开专武返回 -1。
+
+        优先按「强化点数」换算真实等级（玩家可能没点到该阶上限），
+        取不到再退回「该阶上限等级」。
+        """
+        ueqs = list(getattr(unit, 'unique_equip_slot', None) or [])
+        slot = ueqs[idx] if idx < len(ueqs) else None
+        if slot is None:
+            return -1
+        rank = int(getattr(slot, 'rank', 0) or 0)
+        pt = int(getattr(slot, 'enhancement_pt', 0) or 0)
+        if pt > 0:
+            try:
+                lv = int(db.get_unique_equip_level_from_pt(idx + 1, pt) or 0)
+                if lv > 0:
+                    return lv
+            except Exception:
+                pass
+        if rank <= 0:
+            return -1
+        try:
+            return int(db.get_unique_equip_max_level_from_rank(idx + 1, rank) or 0)
+        except Exception:
+            return rank * 10
+
+    return {
+        'level': int(getattr(unit, 'unit_level', 0) or 0),
+        'rarity': int(getattr(unit, 'battle_rarity', 0)
+                      or getattr(unit, 'unit_rarity', 0) or 0),
+        'rank': int(getattr(unit, 'promotion_level', 0) or 0),
+        'equip': equip,
+        'skill': skills,
+        'ueq': _ueq_level(0),
+        'ueq2': _ueq_level(1),
+    }
+
+
+def _arena_talent_levels(data) -> dict:
+    """属性等级（属性强化第一项）：talent_id → 等级。
+
+    客户端只有「属性点总数」，等级由 db 的点数表换算；属性技能 / 大师技能 /
+    职能精通客户端只留了「最后强化的那个节点」，还原不出全量状态，所以不发，
+    服务端那三项继续按原口径。
+    """
+    info = getattr(data, 'princess_knight_info', None)
+    lst = getattr(info, 'talent_level_info_list', None) or []
+    out = {}
+    for item in lst:
+        try:
+            tid = int(item.talent_id)
+            point = int(item.total_point or 0)
+            level = int(db.get_talent_level(point) or 0)
+        except Exception:
+            continue
+        if tid > 0 and level > 0:
+            out[str(tid)] = level
+    return out
+
+
+def _arena_master_skill_node(data) -> int:
+    """大师技能进度：就是最新的那个 MP 节点号（106 就是 106、112 就是 112）。
+
+    大师技能没有「每个节点点了几级」的概念，一个数字就是总进度，
+    所以这个能完整还原，不用猜。
+    """
+    info = getattr(data, 'princess_knight_info', None)
+    node = getattr(info, 'team_skill_latest_node', None)
+    try:
+        return int(getattr(node, 'node_id', 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _arena_build_loadout(client) -> Optional[dict]:
+    """打包玩家真实练度：角色练度 + EX 库存 + 属性等级。
+
+    返回 None 表示拿不到数据（服务端会退回双方满配）。
+    """
+    data = getattr(client, 'data', None)
+    if data is None:
+        return None
+    units = {}
+    for uid, unit in (getattr(data, 'unit', None) or {}).items():
+        try:
+            if not unit or not int(getattr(unit, 'unit_level', 0) or 0):
+                continue
+            units[str(uid)] = _arena_unit_loadout(unit)
+        except Exception:
+            continue
+    if not units:
+        return None
+
+    ex_list, ex_cb_skipped = [], 0
+    for serial, info in (getattr(data, 'ex_equips', None) or {}).items():
+        try:
+            eid = int(getattr(info, 'ex_equipment_id', 0) or 0)
+            if not eid:
+                continue
+            # 会战专用 EX（clan_battle_equip_flag=1）只能挂会战槽，竞技场穿不上也不能算
+            try:
+                if db.ex_equipment_data[eid].clan_battle_equip_flag == 1:
+                    ex_cb_skipped += 1
+                    continue
+            except Exception:
+                pass
+            # rank = EX 强化等级（0~5）
+            lv = int(getattr(info, 'rank', 0) or 0)
+            ex_list.append({'serial': int(serial), 'id': eid,
+                            'lv': lv if lv > 0 else 5})
+        except Exception:
+            continue
+
+    loadout = {'units': units, 'ex': ex_list, 'ex_cb_skipped': ex_cb_skipped}
+    talent = _arena_talent_levels(data)
+    if talent:
+        loadout['talent_levels'] = talent
+    master = _arena_master_skill_node(data)
+    if master > 0:
+        loadout['master_skill_node'] = master
+    return loadout
+
+
+def _arena_loadout_for(module, client, key: str) -> Optional[dict]:
+    """按模块配置决定要不要发练度，并发一条日志说明发了多少。"""
+    if not client or not module.get_config(key):
+        return None
+    try:
+        loadout = _arena_build_loadout(client)
+    except Exception as e:
+        module._warn(f"练度打包失败，本次按满配模拟：{e}")
+        return None
+    if not loadout:
+        return None
+    module._log(f"发给服务端的练度：{len(loadout.get('units') or {})} 个角色、"
+                f"{len(loadout.get('ex') or [])} 件 EX 库存"
+                f"{'（已排除会战专用 %d 件）' % loadout['ex_cb_skipped'] if loadout.get('ex_cb_skipped') else ''}"
+                f"{'、属性等级 %d 项' % len(loadout['talent_levels']) if loadout.get('talent_levels') else ''}"
+                f"{'、大师技能 MP%d' % loadout['master_skill_node'] if loadout.get('master_skill_node') else ''}")
+    loadout.pop('ex_cb_skipped', None)  # 只是本地统计，不发给服务端
+    return loadout
+
+
+# 服务端返回的「这支进攻队模拟时穿的 EX」明细，键是队员 id 排序后的元组
+_ARENA_EX_PLANS = {}
+_ARENA_EX_SLOTS = ('武器', '防具', '饰品')
+
+
+def _arena_ex_key(units) -> tuple:
+    return tuple(sorted(int(u) for u in units))
+
+
+def _arena_remember_ex(units, plan):
+    """记下服务端给的 EX 分配，选中队伍时好照抄到游戏里。"""
+    if units and isinstance(plan, dict) and plan:
+        _ARENA_EX_PLANS[_arena_ex_key(units)] = plan
+
+
+def _arena_ex_name(eid: int) -> str:
+    try:
+        datum = db.ex_equipment_data.get(int(eid))
+        name = getattr(datum, 'name', '') if datum is not None else ''
+        if name:
+            return str(name)
+    except Exception:
+        pass
+    return str(eid)
+
+
+def _arena_ex_text(units) -> str:
+    """把某支队的 EX 穿戴明细转成一行日志；没有明细则返回空串。"""
+    plan = _ARENA_EX_PLANS.get(_arena_ex_key(units))
+    if not plan:
+        return ''
+    parts = []
+    for uid in units:
+        try:
+            gear = plan.get(str(uid)) or plan.get(int(uid)) or []
+        except Exception:
+            gear = []
+        worn = []
+        for i, pair in enumerate(gear[:3]):
+            try:
+                eid, lv = int(pair[0]), int(pair[1])
+            except Exception:
+                continue
+            if not eid:
+                continue
+            worn.append(f"{_ARENA_EX_SLOTS[i]}{_arena_ex_name(eid)}"
+                        + (f"·{lv}" if lv else ''))
+        parts.append(f"{db.get_unit_name(uid)} " + (' / '.join(worn) if worn else '不穿EX'))
+    return 'EX 分配：' + '；'.join(parts)
+
+
+async def _arena_apply_ex(module, teams_units, client) -> Tuple[bool, str]:
+    """把模拟时算出来的 EX 真正穿到账号上（跟着选中的作业走）。
+
+    只动方案里给出了的槽位；没分配的槽位保持原样。同一 serial 全局唯一，
+    不会出现两个人穿同一件（要抢别人身上的会先卸对方那槽）。
+    返回 (是否动过, 没穿上的槽说明)；群消息里只带一句「已配置最优ex装备」。
+    """
+    data = getattr(client, 'data', None)
+    if data is None or not teams_units:
+        return False, ''
+    plans = []
+    for team in teams_units:
+        plan = _ARENA_EX_PLANS.get(_arena_ex_key(team)) or {}
+        if not plan:
+            return False, ''   # 没有明细就不动账号
+        plans.append(plan)
+
+    ex_equips = getattr(data, 'ex_equips', None) or {}
+    units = getattr(data, 'unit', None) or {}
+
+    inv, eid_of = {}, {}
+    # 会战 EX 槽 / 会战限制的那几件不能当普通 EX 穿，直接排除
+    cb_used = set()
+    for unit in units.values():
+        for ex_slot in (getattr(unit, 'cb_ex_equip_slot', None) or []):
+            sid = int(getattr(ex_slot, 'serial_id', 0) or 0)
+            if sid:
+                cb_used.add(sid)
+    try:
+        cb_used |= {int(k) for k in
+                    (getattr(data, 'user_clan_battle_ex_equip_restriction', None) or {})}
+    except Exception:
+        pass
+    for serial, info in ex_equips.items():
+        try:
+            eid = int(getattr(info, 'ex_equipment_id', 0) or 0)
+            if not eid or int(serial) in cb_used:
+                continue
+            try:
+                if db.ex_equipment_data[eid].clan_battle_equip_flag == 1:
+                    continue   # 会战专用 EX 穿不上，别拿来凑
+            except Exception:
+                pass
+            inv.setdefault(eid, []).append((int(getattr(info, 'rank', 0) or 0), int(serial)))
+            eid_of[int(serial)] = eid
+        except Exception:
+            continue
+
+    holder, slot_now = {}, {}
+    for uid, unit in units.items():
+        for idx, ex_slot in enumerate(getattr(unit, 'ex_equip_slot', []) or []):
+            sid = int(getattr(ex_slot, 'serial_id', 0) or 0)
+            slot_now[(int(uid), idx + 1)] = sid
+            if sid:
+                holder[sid] = (int(uid), idx + 1)
+
+    assign, used, skipped = {}, set(), []
+    for team, plan in zip(teams_units, plans):
+        for uid in team:
+            uid = int(uid)
+            gear = plan.get(str(uid)) or plan.get(uid) or []
+            if not gear:
+                continue
+            slot_data = db.unit_ex_equipment_slot.get(uid)
+            cats = ([getattr(slot_data, 'slot_category_1', None),
+                     getattr(slot_data, 'slot_category_2', None),
+                     getattr(slot_data, 'slot_category_3', None)]
+                    if slot_data else [None, None, None])
+            for i, pair in enumerate(list(gear)[:3]):
+                try:
+                    eid, lv = int(pair[0]), int(pair[1])
+                except Exception:
+                    continue
+                if not eid:
+                    continue
+                slot = i + 1
+                try:
+                    real_cat = db.ex_equipment_data[eid].category
+                except Exception:
+                    real_cat = None
+                if cats[i] is not None and real_cat is not None and cats[i] != real_cat:
+                    skipped.append(f"{db.get_unit_name(uid)}槽{slot}部位不符")
+                    continue
+                cands = [(r, s) for r, s in inv.get(eid, []) if s not in used]
+                if not cands:
+                    skipped.append(f"{db.get_unit_name(uid)}槽{slot}没库存")
+                    continue
+                cands.sort(key=lambda x: (x[0] != lv, -x[0], x[1]))
+                sid = cands[0][1]
+                used.add(sid)
+                assign[(uid, slot)] = sid
+
+    if not assign:
+        return False, ''
+
+    # 抢别人的装备时，把对方腾空的槽用自己原来的那件补上（互换，不白丢）
+    for (uid, slot), sid in list(assign.items()):
+        got = holder.get(sid)
+        if not got or got == (uid, slot):
+            continue
+        old = slot_now.get((uid, slot), 0)
+        if not old or old in used or got in assign:
+            continue
+        h_data = db.unit_ex_equipment_slot.get(got[0])
+        h_cat = ([getattr(h_data, 'slot_category_1', None),
+                  getattr(h_data, 'slot_category_2', None),
+                  getattr(h_data, 'slot_category_3', None)][got[1] - 1]
+                 if h_data else None)
+        try:
+            old_cat = db.ex_equipment_data[eid_of.get(old, 0)].category
+        except Exception:
+            old_cat = None
+        if h_cat is not None and old_cat is not None and h_cat != old_cat:
+            continue
+        assign[got] = old
+        used.add(old)
+
+    to_clear = {}
+    for (uid, slot), sid in assign.items():
+        cur = holder.get(sid)
+        if cur and cur != (uid, slot):
+            to_clear.setdefault(cur[0], set()).add(cur[1])
+    for (uid, slot), sid in assign.items():
+        if slot_now.get((uid, slot), 0) not in (0, sid):
+            to_clear.setdefault(uid, set()).add(slot)
+
+    for uid, slots in to_clear.items():
+        try:
+            await client.unit_equip_ex([ExtraEquipChangeUnit(
+                unit_id=uid,
+                ex_equip_slot=[ExtraEquipChangeSlot(slot=s, serial_id=0)
+                               for s in sorted(slots)],
+                cb_ex_equip_slot=None)])
+        except Exception as e:
+            module._warn(f"{db.get_unit_name(uid)} 卸 EX 失败：{e}")
+
+    by_uid, done = {}, []
+    for (uid, slot), sid in assign.items():
+        # 这一槽现在穿的就是方案要的这件：不发请求（多发一次“没有变化”服务器会报错）
+        if slot_now.get((uid, slot), 0) == sid:
+            continue
+        by_uid.setdefault(uid, []).append((slot, sid))
+    if not by_uid:
+        return False, ''   # 模拟分的就是现在这身，一件都不用动
+    for uid, items in by_uid.items():
+        try:
+            await client.unit_equip_ex([ExtraEquipChangeUnit(
+                unit_id=uid,
+                ex_equip_slot=[ExtraEquipChangeSlot(slot=s, serial_id=sid)
+                               for s, sid in sorted(items)],
+                cb_ex_equip_slot=None)])
+            done.append(uid)
+        except Exception as e:
+            # 整批失败：逐槽重试；某槽还失败就换同款别的 serial 再试
+            good = []
+            for s, sid in sorted(items):
+                try:
+                    await client.unit_equip_ex([ExtraEquipChangeUnit(
+                        unit_id=uid,
+                        ex_equip_slot=[ExtraEquipChangeSlot(slot=s, serial_id=sid)],
+                        cb_ex_equip_slot=None)])
+                    good.append(s)
+                    continue
+                except Exception as inner:
+                    last = inner
+                eid = eid_of.get(sid, 0)
+                alts = [s2 for _, s2 in sorted(inv.get(eid, []), key=lambda x: -x[0])
+                        if s2 not in used and s2 != sid]
+                for s2 in alts[:3]:
+                    try:
+                        await client.unit_equip_ex([ExtraEquipChangeUnit(
+                            unit_id=uid,
+                            ex_equip_slot=[ExtraEquipChangeSlot(slot=s, serial_id=s2)],
+                            cb_ex_equip_slot=None)])
+                        used.add(s2)
+                        used.discard(sid)
+                        assign[(uid, s)] = s2
+                        good.append(s)
+                        break
+                    except Exception as inner2:
+                        last = inner2
+                else:
+                    assign.pop((uid, s), None)
+                    skipped.append(f"{db.get_unit_name(uid)}槽{s}没穿上")
+                    module._warn(f"{db.get_unit_name(uid)} 槽{s} 穿 EX 失败：{last}")
+            if good:
+                done.append(uid)
+            else:
+                module._warn(f"{db.get_unit_name(uid)} 穿 EX 失败：{e}")
+
+    if not done:
+        return False, ''
+    # 明细太长，群友看不懂；这里只回“有没有动”和没穿上的槽，具体内容由调用方一句话带过
+    note = ''
+    if skipped:
+        note = '；'.join(skipped)
+    return True, note
+
+
 def _arena_exclude_all(module, key: str, missing_key: str) -> Set[int]:
     """最终排除名单 = 账号配置里手填的「排除角色」+ 自动排除的「查缺角色」。"""
     exclude = _arena_module_exclude(module, key)
@@ -855,17 +1278,22 @@ async def _arena_wait_task(task_id, deadline):
     return last, '超时（%ds）' % deadline
 
 
-async def _arena_suggest_single(defend: List[int], exclude_units=None, want=None) -> List[ArenaQueryResult]:
+async def _arena_suggest_single(defend: List[int], exclude_units=None, want=None,
+                                loadout=None) -> List[ArenaQueryResult]:
     """拿单队建议。「排除角色」既发给服务端，也在本地再滤一遍兜底。
 
     want = 想要几个备选作业，会一起发给服务端（服务端默认只算 2 个）。
+    loadout = 玩家真实练度（服务端用它构造进攻方）；None 表示按满配算。
     """
     ex = set(exclude_units or ())
     want = int(want or 0) or _ARENA_WANT
+    _ARENA_EX_PLANS.clear()  # 每次查询重新记，避免上一次的明细残留
     payload = {'def': _arena_team_text(defend), 'level': _ARENA_LEVEL, 'want': want,
                'target_win_count': want}  # target_win_count 兼容旧服务端
     if ex:
         payload['exclude'] = ' '.join(str(u) for u in sorted(ex))
+    if loadout:
+        payload['loadout'] = loadout
     st, j = await _arena_request('/api/suggest', payload, timeout=30)
     if st != 200 or not isinstance(j, dict) or not j.get('task_id'):
         return []
@@ -878,16 +1306,19 @@ async def _arena_suggest_single(defend: List[int], exclude_units=None, want=None
     for x in (result.get('suggestions') or [])[:want]:
         units = _arena_parse_units(x.get('atk_names'))
         if units and not (set(units) & ex):
+            _arena_remember_ex(units, x.get('ex_plan'))
             teams.append(_arena_make_result(units, x.get('win'), x.get('lose')))
     return teams
 
 
-async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None) -> List[ArenaQueryResult]:
+async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None,
+                               loadout=None) -> List[ArenaQueryResult]:
     n = len(defend)
     if n not in (2, 3):
         return None
     ex = set(exclude_units or ())
     path = '/api/suggest_3v3' if n == 3 else '/api/suggest_nc'
+    _ARENA_EX_PLANS.clear()  # 每次查询重新记，避免上一次的明细残留
     payload = {
         'def': '\n'.join(_arena_team_text(team) for team in defend),
         'level': _ARENA_LEVEL,
@@ -895,6 +1326,8 @@ async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None) -> L
     }
     if ex:
         payload['exclude'] = ' '.join(str(u) for u in sorted(ex))
+    if loadout:
+        payload['loadout'] = loadout
     st, j = await _arena_request(path, payload, timeout=30)
     if st != 200 or not isinstance(j, dict) or not j.get('task_id'):
         return None
@@ -923,6 +1356,7 @@ async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None) -> L
         if not hit:
             return None
         aids, row = hit
+        _arena_remember_ex(aids, row.get('ex_plan'))
         combo.append(_arena_make_result(aids, row.get('win'), row.get('lose')))
     return combo
 
@@ -935,6 +1369,8 @@ async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None) -> L
 @texttype("jjc_exclude_units", "排除角色（不参与组队，角色名/ID 空格分隔，留空不排除）", "")
 @booltype("jjc_exclude_missing", "自动排除没有的角色（按查缺角色缓存）", True)
 @inttype("jjc_suggest_want", "备选作业数", 5, [i for i in range(1, 11)])
+@booltype("jjc_send_loadout", "发送真实练度（等级/技能/专武/EX 库存，按你自己的练度模拟进攻方）", True)
+@booltype("jjc_auto_ex_equip", "自动穿上模拟用的 EX（跟着选中的作业穿，同一件只会穿在一个人身上）", True)
 class jjc_back(Arena):
 
     def target_rank(self) -> int:
@@ -980,6 +1416,19 @@ class jjc_back(Arena):
             self._warn(f"无品级加成：{'，'.join([db.get_unit_name(unit_id) for unit_id in under_rank_bonus_unit])}")
 
         await client.deck_update(ePartyType.ARENA, units_id)
+        applied, note = False, ''
+        if self.get_config("jjc_auto_ex_equip"):
+            applied, note = await _arena_apply_ex(self, [units_id], client)
+            names = ' '.join(db.get_unit_name(u) for u in units_id)
+            idx = int(self.get_config("opponent_jjc_attack_team_id") or 1)
+            tail = "已配置最优ex装备" if applied else "当前就是最优ex，无需更换"
+            self._log("已按这队穿上 EX：")
+            self._log(f"第{idx}解.{units.up}/{units.down} {names} {tail}"
+                      + (f"（{note}）" if note else ""))
+        else:
+            ex_text = _arena_ex_text(units_id)
+            if ex_text:
+                self._log(ex_text)
 
     async def get_rank_info(self, client: pcrclient, rank: int) -> RankingSearchOpponent: 
         for page in range(1, 6):
@@ -1007,12 +1456,14 @@ class jjc_back(Arena):
     async def get_defend_from_histroy_detail(self, history_detail: VersusResultDetail) -> List[int]:
         return [unit.id for unit in history_detail.vs_user_arena_deck]
 
-    async def get_attack_team(self, defen: List[int]) -> List[ArenaQueryResult]:
+    async def get_attack_team(self, defen: List[int], client=None) -> List[ArenaQueryResult]:
         # 排除角色：手填配置 + 自动排除 box 里没有的角色（查缺角色同源数据）
         exclude = _arena_exclude_all(self, "jjc_exclude_units", "jjc_exclude_missing")
         want = int(self.get_config("jjc_suggest_want") or _ARENA_WANT)
+        # 真实练度：把自己的等级/技能/专武/EX 库存发给服务端当进攻方
+        loadout = _arena_loadout_for(self, client, "jjc_send_loadout")
         try:
-            teams = await _arena_suggest_single(defen, exclude, want)
+            teams = await _arena_suggest_single(defen, exclude, want, loadout)
         except Exception as e:
             self._warn(f"竞技场建议调用失败：{e}")
             teams = []
@@ -1037,6 +1488,8 @@ class jjc_back(Arena):
 @inttype("opponent_pjjc_rank", "对手排名", -1, [i for i in range(-20, 101)])
 @texttype("pjjc_exclude_units", "排除角色（不参与组队，角色名/ID 空格分隔，留空不排除）", "")
 @booltype("pjjc_exclude_missing", "自动排除没有的角色（按查缺角色缓存）", True)
+@booltype("pjjc_send_loadout", "发送真实练度（等级/技能/专武/EX 库存，按你自己的练度模拟进攻方）", True)
+@booltype("pjjc_auto_ex_equip", "自动穿上模拟用的 EX（跟着选中的作业穿，同一件只会穿在一个人身上）", True)
 class pjjc_back(Arena):
     def target_rank(self) -> int:
         return self.get_config("opponent_pjjc_rank")
@@ -1088,6 +1541,20 @@ class pjjc_back(Arena):
             deck_list.append(deck)
 
         await client.deck_update_list(deck_list)
+        if self.get_config("pjjc_auto_ex_equip"):
+            applied, note = await _arena_apply_ex(self, units_id, client)
+            self._log("已按这队穿上 EX：")
+            for i, team in enumerate(units):
+                names = ' '.join(db.get_unit_name(u.id) for u in team.atk)
+                tail = "已配置最优ex装备" if applied else "当前就是最优ex，无需更换"
+                self._log(f"第{i + 1}队.{team.up}/{team.down} {names} {tail}")
+            if note:
+                self._log(f"没穿上的槽：{note}")
+        else:
+            for i, unit_id in enumerate(units_id):
+                ex_text = _arena_ex_text(unit_id)
+                if ex_text:
+                    self._log(f"第{i + 1}队{ex_text}")
 
     async def get_rank_info(self, client: pcrclient, rank: int) -> GrandArenaSearchOpponent:
         for page in range(1, 6):
@@ -1139,11 +1606,13 @@ class pjjc_back(Arena):
         self.save_cache(str(history_detail.vs_user_viewer_id), ret)
         return ret
 
-    async def get_attack_team(self, defen: List[List[int]]) -> List[List[ArenaQueryResult]]:
+    async def get_attack_team(self, defen: List[List[int]], client=None) -> List[List[ArenaQueryResult]]:
         # 排除角色：手填配置 + 自动排除 box 里没有的角色（查缺角色同源数据）
         exclude = _arena_exclude_all(self, "pjjc_exclude_units", "pjjc_exclude_missing")
+        # 真实练度：把自己的等级/技能/专武/EX 库存发给服务端当进攻方
+        loadout = _arena_loadout_for(self, client, "pjjc_send_loadout")
         try:
-            combo = await _arena_suggest_multi(defen, exclude)
+            combo = await _arena_suggest_multi(defen, exclude, loadout)
         except Exception as e:
             self._warn(f"竞技场建议调用失败：{e}")
             combo = None
