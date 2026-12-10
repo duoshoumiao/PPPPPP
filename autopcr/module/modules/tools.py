@@ -1361,7 +1361,7 @@ async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None,
         return None
     result = snap.get('result') or {}
     rows = result.get('teams') or []
-    if len(rows) < n:
+    if not rows:
         return None
 
     def key(ids):
@@ -1376,13 +1376,32 @@ async def _arena_suggest_multi(defend: List[List[int]], exclude_units=None,
             by_def[key(dids)] = (aids, row)
 
     combo = []
+    used = set()
+    pending = []   # EX 明细最后统一记：单队查询会清空 _ARENA_EX_PLANS
     for team in defend:
         hit = by_def.get(key(team))
         if not hit:
-            return None
+            # 服务端可能只解出前两队（第 3 队一个解都没出来）。老逻辑整组作废、
+            # 退回作业网，连前两队已经算好的稳赢解也一起丢掉；现在保住已解出的
+            # 队，只为缺的这队单独查一次（排除已占用的角色，避免角色重复）。
+            alt = await _arena_suggest_single(team, exclude_units=sorted(used | ex),
+                                              want=2, loadout=loadout)
+            if not alt:
+                return None
+            aids = [u.id for u in alt[0].atk]
+            if not aids or (set(aids) & used):
+                return None
+            pending.append((aids, _ARENA_EX_PLANS.get(_arena_ex_key(aids))))
+            combo.append(alt[0])
+            used |= set(aids)
+            continue
         aids, row = hit
-        _arena_remember_ex(aids, row.get('ex_plan'))
+        pending.append((aids, row.get('ex_plan')))
         combo.append(_arena_make_result(aids, row.get('win'), row.get('lose')))
+        used |= set(aids)
+    _ARENA_EX_PLANS.clear()
+    for units, plan in pending:
+        _arena_remember_ex(units, plan)
     return combo
 
 
