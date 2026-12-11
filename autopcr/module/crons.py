@@ -8,6 +8,7 @@ from dataclasses_json import dataclass_json
 
 from ..module.modulebase import eResultStatus
 from ..module.accountmgr import instance as usermgr, AccountManager
+from .pjjc_coord import cron_guard
 from ..db.database import db
 from ..constants import CACHE_DIR
 import os
@@ -68,7 +69,8 @@ async def real_run_cron(accountmgr: AccountManager, accounts_to_run, cur):
                         account,
                         eResultStatus.SUCCESS,
                     )
-                    res = await mgr.do_daily()
+                    async with cron_guard(mgr.token):
+                        res = await mgr.do_daily()
                     status = res.status
                     cur = datetime.datetime.now()
                     write_cron_log(

@@ -3,7 +3,6 @@ import re
 import json  
 import random          # 新增  
 import string          # 新增
-import shutil
 import traceback
 import requests
 from hoshino import Service, priv, get_bot
@@ -13,8 +12,7 @@ from nonebot import on_command, CommandSession
 sv = Service(
     '清日常创建', 
     enable_on_default=False,
-    help_='发送"清日常创建"初始化日常配置（自动导入桌面账号文件）\n'  
-          '或发送"清日常创建 账号 密码 用户名"设置账号密码及文件名\n'  
+    help_='发送"清日常创建"初始化日常配置（账号密码请在网站【配置】页填写）\n'  
           '发送"清日常禁用 文件夹名1 [文件夹名2...]"禁用指定文件夹的日常任务\n'  
           '发送"清日常解禁 文件夹名1 [文件夹名2...]"解禁指定文件夹的日常任务\n'  
           '发送"清日常重置密码"将登录密码重置为随机密码'
@@ -93,39 +91,6 @@ def build_login_line(login_url):
     if not login_url or not isinstance(login_url, str) or not login_url.strip():
         return "🌐 清日常地址: （地址暂不可用，请联系管理员）"
     return f"🌐 清日常地址: {login_url.strip()}"
-
-
-def update_json_file(file_path, username, password):
-    """严格只更新username和password字段，其他内容原封不动"""
-    try:
-        with open(file_path, 'r', encoding='utf-8') as f:
-            content = f.read()
-        original_content = content
-        if '"username"' in content:
-            content = re.sub(
-                r'("username"\s*:\s*")[^"]*(")',
-                f'\\g<1>{username}\\g<2>',
-                content
-            )
-        else:
-            content = content.replace('{', f'{{\n    "username": "{username}",', 1)
-        if '"password"' in content:
-            content = re.sub(
-                r'("password"\s*:\s*")[^"]*(")',
-                f'\\g<1>{password}\\g<2>',
-                content
-            )
-        else:
-            content = content.replace('{', f'{{\n    "password": "{password}",', 1)
-        try:
-            json.loads(content)
-        except json.JSONDecodeError as e:
-            content = original_content
-            raise Exception(f"更新后JSON格式无效，已恢复原文件: {str(e)}")
-        with open(file_path, 'w', encoding='utf-8', newline='') as f:
-            f.write(content)
-    except Exception as e:
-        raise Exception(f"更新JSON文件失败: {str(e)}")
 
 
 def update_secret_status(user_dirs, enable: bool):  
@@ -248,29 +213,17 @@ def reset_secret_password_random(secret_file):
         raise Exception(f"重置secret随机密码失败: {str(e)}")
 
 
-async def create_daily_config(user_id, username=None, password=None, filename=None):
+async def create_daily_config(user_id):
     """返回 (文本, login_url)。文本里**直接嵌入 URL**（QQ 官方 bot API 只支持纯文本）。
-    图片部分保留，但官方 API 拉不到 docimg 图片时会报 400，不影响文本送达。"""
+    图片部分保留，但官方 API 拉不到 docimg 图片时会报 400，不影响文本送达。
+
+    账号文件（<账号名>.json）统一由网站端 AccountManager.create_account() 创建，
+    这里只负责 secret 配置与登录地址，不再生成任何账号文件。"""
     try:
         hoshino_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
         base_dir = os.path.join(hoshino_dir, 'modules', 'autopcr', 'cache', 'http_server')
         user_dir = os.path.join(base_dir, user_id)
         secret_file = os.path.join(user_dir, 'secret')
-        
-        if os.name == 'nt':
-            import winreg
-            try:
-                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders')
-                desktop_path = winreg.QueryValueEx(key, "Desktop")[0]
-                winreg.CloseKey(key)
-            except:
-                desktop_path = os.path.join(os.path.expanduser('~'), 'Desktop')
-        else:
-            desktop_path = os.path.join(os.path.expanduser('~'), 'Desktop')
-        
-        src_json = os.path.join(desktop_path, '我的账号.json')
-        json_filename = filename if filename else '我的账号.json'
-        dst_json = os.path.join(user_dir, json_filename)
         
         os.makedirs(base_dir, exist_ok=True)
         os.makedirs(user_dir, exist_ok=True)
@@ -295,36 +248,6 @@ async def create_daily_config(user_id, username=None, password=None, filename=No
 👤 用户ID: {user_id}
 {login_line}
 🔑 如需修改密码，请发送：清日常重置密码''', login_url
-        
-        if os.path.exists(src_json):
-            try:
-                if not os.path.exists(dst_json):
-                    shutil.copy2(src_json, dst_json)
-                    file_msg += "，✅ 桌面账号文件已复制"
-                else:
-                    file_msg += "，ℹ️ 目标文件夹已存在账号文件，未覆盖"
-                if username and password:
-                    try:
-                        update_json_file(dst_json, username, password)
-                        file_msg += "，账号密码已设置"
-                    except Exception as e:
-                        backup_json = f"{dst_json}.bak"
-                        if os.path.exists(backup_json):
-                            shutil.move(backup_json, dst_json)
-                        file_msg += f"，⚠️ 账号文件更新失败: {str(e)}"
-            except Exception as e:
-                file_msg += f"，⚠️ 账号文件复制失败: {str(e)}"
-        else:
-            if username and password:
-                account_data = {
-                    "username": username,
-                    "password": password
-                }
-                with open(dst_json, 'w', encoding='utf-8') as f:
-                    json.dump(account_data, f, ensure_ascii=False, separators=(',', ':'))
-                file_msg += "，✅ 账号密码已创建"
-            else:
-                file_msg += f"，⚠️ 未找到桌面上的账号文件，请手动放入：\n{user_dir}"
         
         login_url = build_login_url()
         login_line = build_login_line(login_url)
@@ -352,11 +275,7 @@ async def create_daily_config(user_id, username=None, password=None, filename=No
 @sv.on_prefix('清日常创建')
 async def create_daily_file(bot, ev: CQEvent):
     user_id = str(ev.user_id)
-    args = ev.message.extract_plain_text().strip().split()
-    filename = None
-    if len(args) >= 1:
-        filename = args[0] + '.json' if not args[0].endswith('.json') else args[0]
-    result, login_url = await create_daily_config(user_id, username=None, password=None, filename=filename)
+    result, login_url = await create_daily_config(user_id)
     sv.logger.info(f'[清日常创建] user_id={user_id!r} login_url={login_url!r}')
     # 直接发送：URL 已嵌入文本，官方 bot 客户端自动渲染为可点击链接
     await bot.send(ev, result)
@@ -416,21 +335,7 @@ async def enable_daily(bot, ev: CQEvent):
 # @on_command('清日常创建', aliases=('创建清日常', '初始化清日常'), permission=priv.NORMAL)
 async def private_create_daily(session: CommandSession):
     user_id = str(session.event.user_id)
-    args = session.current_arg_text.strip().split()
-    username = None
-    password = None
-    filename = None
-    if len(args) >= 3:
-        username = args[0]
-        password = args[1]
-        filename = args[2] + '.json' if not args[2].endswith('.json') else args[2]
-    elif len(args) == 2:
-        username = args[0]
-        password = args[1]
-    elif len(args) == 1:
-        await session.send('请输入完整的账号和密码，格式：清日常创建 账号 密码 [用户名]')
-        return
-    result, login_url = await create_daily_config(user_id, username, password, filename)
+    result, login_url = await create_daily_config(user_id)
     sv.logger.info(f'[清日常创建/私聊] user_id={user_id!r} login_url={login_url!r}')
     await session.send(result)
 

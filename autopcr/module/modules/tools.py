@@ -887,6 +887,32 @@ def _arena_master_skill_node(data) -> int:
         return 0
 
 
+def _arena_ex_subs(info):
+    """这件 EX 的真实词条：[[status, step] × 4]，按 slot_number 0~3 对齐。
+
+    status = 词条 id，step = 词条等级（0~4）。拿不到字段时返回 None，
+    服务端就按老行为（该类别标准词条 + 满级）硬填。粉/金装本来没有词条，
+    sub_status 是空列表，这里会回一排 [0, 0]，服务端据此填「无词条」。
+    """
+    raw = getattr(info, 'sub_status', None)
+    if raw is None:
+        return None
+    out = [[0, 0], [0, 0], [0, 0], [0, 0]]
+    for sub in raw or ():
+        try:
+            slot = int(getattr(sub, 'slot_number', -1))
+        except (TypeError, ValueError):
+            continue
+        if slot < 0 or slot > 3:
+            continue
+        try:
+            out[slot] = [int(getattr(sub, 'status', 0) or 0),
+                         int(getattr(sub, 'step', 0) or 0)]
+        except (TypeError, ValueError):
+            out[slot] = [0, 0]
+    return out
+
+
 def _arena_build_loadout(client) -> Optional[dict]:
     """打包玩家真实练度：角色练度 + EX 库存 + 属性等级。
 
@@ -926,9 +952,14 @@ def _arena_build_loadout(client) -> Optional[dict]:
                 rarity = int(db.ex_equipment_data[eid].rarity or 5)
             except Exception:
                 rarity = 5
-            ex_list.append({'serial': int(serial), 'id': eid,
-                            'lv': lv if lv > 0 else 5,
-                            'r': rarity})
+            item = {'serial': int(serial), 'id': eid,
+                    'lv': lv if lv > 0 else 5,
+                    'r': rarity}
+            # 真实词条（这件装备实际刷出来的），没有就交给服务端按满级算
+            subs = _arena_ex_subs(info)
+            if subs is not None:
+                item['subs'] = subs
+            ex_list.append(item)
         except Exception:
             continue
 

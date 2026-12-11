@@ -11,6 +11,13 @@ from .autopcr.util.draw_table import outp_b64
 from .autopcr.http_server.httpserver import HttpServer
 from .autopcr.db.database import db
 from .autopcr.module.accountmgr import Account, AccountManager, instance as usermgr
+from .autopcr.module.pjjc_coord import (
+    cron_guard,
+    cron_is_busy,
+    wait_cron_idle,
+    mark_pjjc_active,
+    mark_pjjc_inactive,
+)
 from .autopcr.model.requests import DomeMissionIndexRequest
 from .autopcr.db.dbstart import db_start
 from .autopcr.util.draw import instance as drawer
@@ -919,7 +926,9 @@ async def clean_daily_all(botev: BotEvent, accmgr: AccountManager):
     is_admin_call = await botev.is_admin()
     async def clean_daily_pre(alias: str):
         async with accmgr.load(alias) as acc:
-            return await acc.do_daily(is_admin_call)
+            # 与自动换防/换组互斥：清日常期间让它们暂停，结束后继续
+            async with cron_guard(acc.token):
+                return await acc.do_daily(is_admin_call)
 
     for acc in accmgr.accounts():
         alias.append(escape(acc))
@@ -1084,7 +1093,10 @@ async def clean_daily_from(botev: BotEvent, acc: Account):
         loop = asyncio.get_event_loop()
         loop.create_task(check_validate(botev, acc.qq))
 
-        res = await acc.do_daily(is_admin_call)
+        # 清日常执行期间标记该账号忙碌，自动换防/换组会自动让路，
+        # 清日常结束后再继续检测，避免两者抢占同一个账号的登录会话。
+        async with cron_guard(acc.token):
+            res = await acc.do_daily(is_admin_call)
         resp = res.get_result()
         img = await drawer.draw_tasks_result(resp)
         msg = f"{alias}"
@@ -3412,212 +3424,187 @@ async def restore_ex_state_tool(botev: BotEvent):
     await botev.send("请稍等")  
     return {}  
 
-@sv.on_prefix(f"{prefix}pjjc自动换防")  
-@wrap_hoshino_event  
-@wrap_accountmgr  
-@wrap_account  
-async def pjjc_auto_def_switch(botev: BotEvent, acc):  
-    import time as _time  
-    import random  
-    import itertools  
-    from datetime import datetime as dt, timedelta  
-  
-    alias = getattr(acc, 'alias', '未知账号')  
-    sender_qq = await botev.send_qq()  
-  
-    # 检查是否已有运行中的任务  
-    if sender_qq in _auto_def_stop_events:  
-        await botev.finish(f"已有正在运行的自动换防任务，请先发送 {prefix}终止换防")  
-  
-    shuffle_count = 0  
-    check_interval = 2        # 每2秒检查一次被刺  
-  
-    stop_event = asyncio.Event()  
-    _auto_def_stop_events[sender_qq] = stop_event 
-    # 计算下一个05:00（游戏日重置时间），到达后强制终止  
-    now = dt.now()  
-    deadline = now.replace(hour=5, minute=0, second=0, microsecond=0)  
-    if now >= deadline:  
-        deadline += timedelta(days=1)    
-  
-    try:  
-        client = acc.client  
-        await client.activate()  
-  
-        # Login if needed  
-        from .autopcr.core.pcrclient import eLoginStatus  
-        if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:  
-            await client.login()  
-  
-        # 获取初始历史记录基线  
-        history_resp = await client.get_grand_arena_history()  
-        known_log_ids = set()  
-        if history_resp.grand_arena_history_list:  
-            for h in history_resp.grand_arena_history_list:  
-                known_log_ids.add(h.log_id)  
-  
-        # --- 换防逻辑提取为内部函数 ---  
-        async def do_shuffle():  
-            from .autopcr.model.common import DeckListData  
-            from .autopcr.model.enums import ePartyType  
-  
-            # 检查换防次数限制  
-            info = await client.get_grand_arena_info()  
-            limit_info = info.update_deck_times_limit  
-            if limit_info.round_times == limit_info.round_max_limited_times:  
-                ok_time = db.format_time(db.parse_time(limit_info.round_end_time))  
-                return None, f"已达到换防次数上限{limit_info.round_max_limited_times}，请于{ok_time}后再试，自动换防终止"  
-            if limit_info.daily_times == limit_info.daily_max_limited_times:  
-                return None, f"已达到每日换防次数上限{limit_info.daily_max_limited_times}，自动换防终止"  
-  
-            limit_msg = ""  
-            if limit_info.round_times:  
-                limit_msg = f"{db.format_time(db.parse_time(limit_info.round_end_time))}刷新"  
-  
-            # 生成错排  
-            team_cnt = 3  
-            teams = [list(x) for x in itertools.permutations(range(team_cnt))]  
-            teams = [x for x in teams if all(x[i] != i for i in range(team_cnt))]  
-            ids = random.choice(teams)  
-  
-            # 构建 deck list  
-            deck_list = []  
-            for i in range(team_cnt):  
-                deck_number_src = getattr(ePartyType, f"GRAND_ARENA_DEF_{i + 1}")  
-                units = client.data.deck_list[deck_number_src]  
-                units_id = [getattr(units, f"unit_id_{j + 1}") for j in range(5)]  
-  
-                deck = DeckListData()  
-                deck.deck_number = getattr(ePartyType, f"GRAND_ARENA_DEF_{ids[i] + 1}")  
-                deck.unit_list = units_id  
-                deck_list.append(deck)  
-  
-            deck_list.sort(key=lambda x: x.deck_number)  
-            await client.deck_update_list(deck_list)  
-  
-            shuffle_msg = '\n'.join([f"队伍{i+1} -> 位置{ids[i]+1}" for i in range(team_cnt)])  
-            result_msg = (  
-                f"{shuffle_msg}\n"  
-                f"本轮换防次数{limit_info.round_times + 1}/{limit_info.round_max_limited_times}，{limit_msg}\n"  
-                f"今日换防次数{limit_info.daily_times + 1}/{limit_info.daily_max_limited_times}"  
-            )  
-            return ids, result_msg  
-  
-        await botev.send(  
-            f"到达05:00将自动终止\n"
-            f"{alias} pjjc自动换防已开启\n"  
-            f"每2秒检测被刺记录，被刺立即换防\n"  
-            f"未被刺不换防\n"  
-            f"发送 {prefix}终止换防 可停止"  
-        )  
-  
-        while True:  
-            # 每2秒检查一次  
-            try:  
-                await asyncio.wait_for(stop_event.wait(), timeout=check_interval)  
-                await botev.send(f"{alias} 收到终止信号，自动换防已停止，共执行换防{shuffle_count}次")  
-                client.deactivate()  
-                return  
-            except asyncio.TimeoutError:  
-                pass  
-            # 到达05:00强制终止  
-            if dt.now() >= deadline:  
-                await botev.send(f"{alias} 已到05:00，自动换防已强制终止，共执行换防{shuffle_count}次")  
-                client.deactivate()  
+@sv.on_prefix(f"{prefix}pjjc自动换防")
+@wrap_hoshino_event
+@wrap_accountmgr
+@wrap_account
+async def pjjc_auto_def_switch(botev: BotEvent, acc):
+    alias = getattr(acc, 'alias', '未知账号')
+    sender_qq = await botev.send_qq()
+
+    # 检查是否已有运行中的任务
+    if sender_qq in _auto_def_stop_events:
+        await botev.finish(f"已有正在运行的自动换防任务，请先发送 {prefix}终止换防")
+
+    stop_event = asyncio.Event()
+    _auto_def_stop_events[sender_qq] = stop_event
+
+    # 后台循环不再持有 acc 上下文，先把需要的信息取出来
+    qid = acc.qq
+    token = acc.token
+
+    await botev.send(
+        f"到达05:00将自动终止\n"
+        f"{alias} pjjc自动换防已开启\n"
+        f"每2秒检测被刺记录，被刺立即换防\n"
+        f"未被刺不换防\n"
+        f"清日常/定时任务执行时自动让路，结束后继续\n"
+        f"发送 {prefix}终止换防 可停止"
+    )
+
+    # 放到后台执行：立即释放账号锁，避免长期独占导致清日常/定时任务无法执行
+    asyncio.get_event_loop().create_task(
+        _auto_def_loop(botev, sender_qq, qid, alias, token, stop_event)
+    )
+
+
+async def _auto_def_loop(botev: BotEvent, sender_qq, qid, alias, token, stop_event):
+    """自动换防后台循环。
+
+    每一轮只短时持有账号锁与 client，检测完立即释放；
+    检测到清日常/定时任务运行时暂停让路，等其结束后自动继续。
+    """
+    import itertools
+    import random
+    from datetime import datetime as _dt, timedelta
+    from .autopcr.core.pcrclient import eLoginStatus
+    from .autopcr.model.common import DeckListData
+    from .autopcr.model.enums import ePartyType
+
+    shuffle_count = 0
+    check_interval = 2
+    known_log_ids = set()
+    baseline_inited = False
+
+    now = _dt.now()
+    deadline = now.replace(hour=5, minute=0, second=0, microsecond=0)
+    if now >= deadline:
+        deadline += timedelta(days=1)
+
+    mark_pjjc_active(token)
+
+    async def do_shuffle(client):
+        info = await client.get_grand_arena_info()
+        limit_info = info.update_deck_times_limit
+        if limit_info.round_times == limit_info.round_max_limited_times:
+            ok_time = db.format_time(db.parse_time(limit_info.round_end_time))
+            return None, f"已达到换防次数上限{limit_info.round_max_limited_times}，请于{ok_time}后再试，自动换防终止"
+        if limit_info.daily_times == limit_info.daily_max_limited_times:
+            return None, f"已达到每日换防次数上限{limit_info.daily_max_limited_times}，自动换防终止"
+
+        limit_msg = ""
+        if limit_info.round_times:
+            limit_msg = f"{db.format_time(db.parse_time(limit_info.round_end_time))}刷新"
+
+        team_cnt = 3
+        teams = [list(x) for x in itertools.permutations(range(team_cnt))]
+        teams = [x for x in teams if all(x[i] != i for i in range(team_cnt))]
+        ids = random.choice(teams)
+
+        deck_list = []
+        for i in range(team_cnt):
+            deck_number_src = getattr(ePartyType, f"GRAND_ARENA_DEF_{i + 1}")
+            units = client.data.deck_list[deck_number_src]
+            units_id = [getattr(units, f"unit_id_{j + 1}") for j in range(5)]
+
+            deck = DeckListData()
+            deck.deck_number = getattr(ePartyType, f"GRAND_ARENA_DEF_{ids[i] + 1}")
+            deck.unit_list = units_id
+            deck_list.append(deck)
+
+        deck_list.sort(key=lambda x: x.deck_number)
+        await client.deck_update_list(deck_list)
+
+        shuffle_msg = '\n'.join([f"队伍{i + 1} -> 位置{ids[i] + 1}" for i in range(team_cnt)])
+        result_msg = (
+            f"{shuffle_msg}\n"
+            f"本轮换防次数{limit_info.round_times + 1}/{limit_info.round_max_limited_times}，{limit_msg}\n"
+            f"今日换防次数{limit_info.daily_times + 1}/{limit_info.daily_max_limited_times}"
+        )
+        return ids, result_msg
+
+    try:
+        while True:
+            # 终止信号
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=check_interval)
+                await botev.send(f"{alias} 收到终止信号，自动换防已停止，共执行换防{shuffle_count}次")
                 return
-  
-            # 检查被刺记录  
-            try:  
-                history_resp = await client.get_grand_arena_history()  
-                if history_resp.grand_arena_history_list:  
-                    new_attacks = []  
-                    for h in history_resp.grand_arena_history_list:  
-                        if h.log_id not in known_log_ids:  
-                            known_log_ids.add(h.log_id)  
-                            if not h.is_challenge:  
-                                opponent = h.opponent_user  
-                                attack_time = dt.fromtimestamp(h.versus_time)  
-                                new_attacks.append(f"{opponent.user_name}({opponent.viewer_id}) {attack_time} 被刺")  
-  
-                    if new_attacks:  
-                        # 被刺了，立即换防  
-                        attack_msg = "\n".join(new_attacks)  
-                        try:  
-                            result = await do_shuffle()  
-                            if result[0] is None:  
-                                await botev.send(  
-                                    f"{alias} 检测到被刺记录：\n{attack_msg}\n"  
-                                    f"尝试立即换防但{result[1]}"  
-                                )  
-                                break  
-                            shuffle_count += 1  
-  
-                            await botev.send(  
-                                f"{alias} 检测到被刺记录：\n{attack_msg}\n"  
-                                f"已立即执行第{shuffle_count}次换防！\n"  
-                                f"{result[1]}\n"  
-                                f"正在下线并重新上线..."  
-                            )  
-                              
-                            # 换防后下线  
-                            client.deactivate()  
-                              
-                            # 重新上线  
-                            await client.activate()  
-                            if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:  
-                                await client.login()  
-                              
-                            # 重建历史记录基线（清空旧数据，从服务器重新获取）  
-                            known_log_ids.clear()  
-                            history_resp2 = await client.get_grand_arena_history()  
-                            if history_resp2.grand_arena_history_list:  
-                                for h2 in history_resp2.grand_arena_history_list:  
-                                    known_log_ids.add(h2.log_id)  
-                              
-                            await botev.send(  
-                                f"{alias} 已重新上线，继续每2秒检测被刺"  
-                            ) 
-                            
-                        except Exception as e:  
-                            logger.error(f"pjjc自动换防被刺立即换防出错: {str(e)}")  
-                            await botev.send(  
-                                f"{alias} 检测到被刺记录：\n{attack_msg}\n"  
-                                f"立即换防出错: {str(e)[:200]}\n"  
-                                f"尝试下线并重新上线..."  
-                            )  
-                            try:  
-                                client.deactivate()  
-                                await client.activate()  
-                                if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:  
-                                    await client.login()  
-                                known_log_ids.clear()  
-                                history_resp_err = await client.get_grand_arena_history()  
-                                if history_resp_err.grand_arena_history_list:  
-                                    for h_err in history_resp_err.grand_arena_history_list:  
-                                        known_log_ids.add(h_err.log_id)  
-                            except:  
-                                await botev.send(f"{alias} 重新登录失败，自动换防终止")  
-                                break
-                                
-            except Exception as e:  
-                logger.error(f"pjjc自动换防检查被刺出错: {str(e)}")  
-                try:  
-                    if client.logged == eLoginStatus.NOT_LOGGED:  
-                        await client.login()  
-                except:  
-                    await botev.send(f"{alias} 重新登录失败，自动换防终止")  
-                    break  
-  
-        client.deactivate()  
-        await botev.send(f"{alias} pjjc自动换防已结束，共执行换防{shuffle_count}次")  
-  
-    except Exception as e:  
-        try:  
-            client.deactivate()  
-        except:  
-            pass  
-        await botev.send(f"{alias} pjjc自动换防异常终止: {str(e)[:300]}")  
-    finally:  
+            except asyncio.TimeoutError:
+                pass
+            # 到达05:00强制终止
+            if _dt.now() >= deadline:
+                await botev.send(f"{alias} 已到05:00，自动换防已强制终止，共执行换防{shuffle_count}次")
+                return
+
+            # 清日常/定时任务优先：暂停让路，结束后继续
+            if cron_is_busy(token):
+                await botev.send(f"{alias} 检测到清日常/定时任务执行中，自动换防暂停，等待其结束后继续")
+                await wait_cron_idle(token)
+                baseline_inited = False  # 期间账号状态可能变化，重建基线
+                await botev.send(f"{alias} 清日常/定时任务已结束，自动换防继续")
+                continue
+
+            # 短时持锁做一次检测
+            try:
+                async with usermgr.load(qid) as accmgr:
+                    async with accmgr.load(alias) as acc:
+                        client = acc.client
+                        await client.activate()
+                        try:
+                            if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:
+                                await client.login()
+
+                            history_resp = await client.get_grand_arena_history()
+                            hlist = history_resp.grand_arena_history_list or []
+                            if not baseline_inited:
+                                for h in hlist:
+                                    known_log_ids.add(h.log_id)
+                                baseline_inited = True
+                            else:
+                                new_attacks = []
+                                for h in hlist:
+                                    if h.log_id not in known_log_ids:
+                                        known_log_ids.add(h.log_id)
+                                        if not h.is_challenge:
+                                            opponent = h.opponent_user
+                                            attack_time = _dt.fromtimestamp(h.versus_time)
+                                            new_attacks.append(f"{opponent.user_name}({opponent.viewer_id}) {attack_time} 被刺")
+
+                                if new_attacks:
+                                    attack_msg = "\n".join(new_attacks)
+                                    result = await do_shuffle(client)
+                                    if result[0] is None:
+                                        await botev.send(
+                                            f"{alias} 检测到被刺记录：\n{attack_msg}\n"
+                                            f"尝试立即换防但{result[1]}"
+                                        )
+                                        break
+                                    shuffle_count += 1
+                                    await botev.send(
+                                        f"{alias} 检测到被刺记录：\n{attack_msg}\n"
+                                        f"已立即执行第{shuffle_count}次换防！\n"
+                                        f"{result[1]}\n"
+                                        f"正在下线并重新上线..."
+                                    )
+                                    # 换防后重建基线，避免把本次操作误判为新的被刺
+                                    known_log_ids.clear()
+                                    history_resp2 = await client.get_grand_arena_history()
+                                    for h2 in (history_resp2.grand_arena_history_list or []):
+                                        known_log_ids.add(h2.log_id)
+                                    await botev.send(f"{alias} 已重新上线，继续每2秒检测被刺")
+                        finally:
+                            client.deactivate()
+            except Exception as e:
+                logger.error(f"pjjc自动换防检测出错: {str(e)}")
+                # 首次初始化就失败（多半是登录失败），直接终止，避免刷屏重试
+                if not baseline_inited:
+                    await botev.send(f"{alias} 自动换防初始化失败: {str(e)[:200]}")
+                    return
+
+        await botev.send(f"{alias} pjjc自动换防已结束，共执行换防{shuffle_count}次")
+    finally:
+        mark_pjjc_inactive(token)
         _auto_def_stop_events.pop(sender_qq, None)
   
   
@@ -3630,219 +3617,197 @@ async def pjjc_stop_auto_def(botev: BotEvent):
     else:  
         await botev.send("当前没有正在运行的自动换防任务")
 
-@sv.on_prefix(f"{prefix}pjjc自动换组")  
-@wrap_hoshino_event  
-@wrap_accountmgr  
-@wrap_account  
-async def pjjc_auto_regroup_switch(botev: BotEvent, acc):  
-    import random  
-    from datetime import datetime as dt, timedelta
-  
-    alias = getattr(acc, 'alias', '未知账号')  
-    sender_qq = await botev.send_qq()  
-  
-    if sender_qq in _auto_regroup_stop_events:  
-        await botev.finish(f"已有正在运行的自动换组任务，请先发送 {prefix}终止换组")  
-  
-    # 从账号配置 pjjc_rotate_teams 读取多组阵容（先用 pjjc定时轮换防守 模块配置好）  
-    text = acc.data.config.get("pjjc_rotate_teams", "") or ""  
-    blocks = [b for b in text.split("\n\n") if b.strip()]  
-    groups = []  
-    unknown = []  
-    for block in blocks:  
-        lines = [l for l in block.splitlines() if l.strip()]  
-        if len(lines) != 3:  
-            await botev.finish(f"每组必须恰好3支队伍，检测到{len(lines)}行")  
-        teams = []  
-        for line in lines:  
-            units = []  
-            for name in line.strip().split():  
-                uid = get_id_from_name(name)  
-                if uid:  
-                    units.append(uid * 100 + 1)  
-                elif name and name[0].isdigit() and get_id_from_name(name[1:]):  
-                    units.append(get_id_from_name(name[1:]) * 100 + 1)  
-                else:  
-                    unknown.append(name)  
-            teams.append(units)  
-        groups.append(teams)  
-    if unknown:  
-        await botev.finish(f"未知昵称{', '.join(unknown)}")  
-    if not groups:  
-        await botev.finish(f"未配置阵容组，请在【pjjc定时轮换防守】里填写 pjjc_rotate_teams")  
-  
-    shuffle_count = 0  
-    check_interval = 2  
-    last_group = -1  
-  
-    stop_event = asyncio.Event()  
-    _auto_regroup_stop_events[sender_qq] = stop_event  
-  
-    # 计算下一个05:00（游戏日重置时间），到达后强制终止  
-    now = dt.now()  
-    deadline = now.replace(hour=5, minute=0, second=0, microsecond=0)  
-    if now >= deadline:  
-        deadline += timedelta(days=1)  
-  
-    try:  
-        client = acc.client  
-        await client.activate()  
-  
-        from .autopcr.core.pcrclient import eLoginStatus  
-        if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:  
-            await client.login()  
-  
-        history_resp = await client.get_grand_arena_history()  
-        known_log_ids = set()  
-        if history_resp.grand_arena_history_list:  
-            for h in history_resp.grand_arena_history_list:  
-                known_log_ids.add(h.log_id)  
-  
-        # --- 换组逻辑（替换原 do_shuffle 的错排逻辑）---  
-        async def do_regroup():  
-            nonlocal last_group  
-            from .autopcr.model.common import DeckListData  
-            from .autopcr.model.enums import ePartyType  
-  
-            info = await client.get_grand_arena_info()  
-            limit_info = info.update_deck_times_limit  
-            if limit_info.round_times == limit_info.round_max_limited_times:  
-                ok_time = db.format_time(db.parse_time(limit_info.round_end_time))  
-                return None, f"已达到换防次数上限{limit_info.round_max_limited_times}，请于{ok_time}后再试，自动换组终止"  
-            if limit_info.daily_times == limit_info.daily_max_limited_times:  
-                return None, f"已达到每日换防次数上限{limit_info.daily_max_limited_times}，自动换组终止"  
-  
-            limit_msg = ""  
-            if limit_info.round_times:  
-                limit_msg = f"{db.format_time(db.parse_time(limit_info.round_end_time))}刷新"  
-  
-            # 不与上一组重复地随机选一组  
-            candidates = [i for i in range(len(groups)) if i != last_group] or list(range(len(groups)))  
-            gi = random.choice(candidates)  
-            last_group = gi  
-  
-            selected = groups[gi][:]  
-            random.shuffle(selected)  
-            deck_list = []  
-            for i in range(3):  
-                deck = DeckListData()  
-                deck.deck_number = getattr(ePartyType, f"GRAND_ARENA_DEF_{i + 1}")  
-                deck.unit_list = selected[i]  
-                deck_list.append(deck)  
-            deck_list.sort(key=lambda x: x.deck_number)  
-            await client.deck_update_list(deck_list)  
-  
-            result_msg = (  
-                f"已切换到第{gi + 1}组\n"  
-                f"本轮换防次数{limit_info.round_times + 1}/{limit_info.round_max_limited_times}，{limit_msg}\n"  
-                f"今日换防次数{limit_info.daily_times + 1}/{limit_info.daily_max_limited_times}"  
-            )  
-            return gi, result_msg  
-  
-        await botev.send(  
-            f"{alias} pjjc自动换组已开启（共{len(groups)}组）\n"  
-            f"每2秒检测被刺记录，被刺立即随机换组（不重复上一组）\n"  
-            f"发送 {prefix}终止换组 可停止"  
-        )  
-  
-        while True:  
-            try:  
-                await asyncio.wait_for(stop_event.wait(), timeout=check_interval)  
-                await botev.send(f"{alias} 收到终止信号，自动换组已停止，共执行换组{shuffle_count}次")  
-                client.deactivate()  
-                return  
-            except asyncio.TimeoutError:  
+@sv.on_prefix(f"{prefix}pjjc自动换组")
+@wrap_hoshino_event
+@wrap_accountmgr
+@wrap_account
+async def pjjc_auto_regroup_switch(botev: BotEvent, acc):
+    alias = getattr(acc, 'alias', '未知账号')
+    sender_qq = await botev.send_qq()
+
+    if sender_qq in _auto_regroup_stop_events:
+        await botev.finish(f"已有正在运行的自动换组任务，请先发送 {prefix}终止换组")
+
+    # 从账号配置 pjjc_rotate_teams 读取多组阵容（先用 pjjc定时轮换防守 模块配置好）
+    text = acc.data.config.get("pjjc_rotate_teams", "") or ""
+    blocks = [b for b in text.split("\n\n") if b.strip()]
+    groups = []
+    unknown = []
+    for block in blocks:
+        lines = [l for l in block.splitlines() if l.strip()]
+        if len(lines) != 3:
+            await botev.finish(f"每组必须恰好3支队伍，检测到{len(lines)}行")
+        teams = []
+        for line in lines:
+            units = []
+            for name in line.strip().split():
+                uid = get_id_from_name(name)
+                if uid:
+                    units.append(uid * 100 + 1)
+                elif name and name[0].isdigit() and get_id_from_name(name[1:]):
+                    units.append(get_id_from_name(name[1:]) * 100 + 1)
+                else:
+                    unknown.append(name)
+            teams.append(units)
+        groups.append(teams)
+    if unknown:
+        await botev.finish(f"未知昵称{', '.join(unknown)}")
+    if not groups:
+        await botev.finish(f"未配置阵容组，请在【pjjc定时轮换防守】里填写 pjjc_rotate_teams")
+
+    stop_event = asyncio.Event()
+    _auto_regroup_stop_events[sender_qq] = stop_event
+
+    qid = acc.qq
+    token = acc.token
+
+    await botev.send(
+        f"{alias} pjjc自动换组已开启（共{len(groups)}组）\n"
+        f"每2秒检测被刺记录，被刺立即随机换组（不重复上一组）\n"
+        f"清日常/定时任务执行时自动让路，结束后继续\n"
+        f"发送 {prefix}终止换组 可停止"
+    )
+
+    asyncio.get_event_loop().create_task(
+        _auto_regroup_loop(botev, sender_qq, qid, alias, token, stop_event, groups)
+    )
+
+
+async def _auto_regroup_loop(botev: BotEvent, sender_qq, qid, alias, token, stop_event, groups):
+    """自动换组后台循环，逻辑同自动换防，只是换组而非错排。"""
+    import random
+    from datetime import datetime as _dt, timedelta
+    from .autopcr.core.pcrclient import eLoginStatus
+    from .autopcr.model.common import DeckListData
+    from .autopcr.model.enums import ePartyType
+
+    shuffle_count = 0
+    check_interval = 2
+    last_group = -1
+    known_log_ids = set()
+    baseline_inited = False
+
+    now = _dt.now()
+    deadline = now.replace(hour=5, minute=0, second=0, microsecond=0)
+    if now >= deadline:
+        deadline += timedelta(days=1)
+
+    mark_pjjc_active(token)
+
+    async def do_regroup(client):
+        nonlocal last_group
+        info = await client.get_grand_arena_info()
+        limit_info = info.update_deck_times_limit
+        if limit_info.round_times == limit_info.round_max_limited_times:
+            ok_time = db.format_time(db.parse_time(limit_info.round_end_time))
+            return None, f"已达到换防次数上限{limit_info.round_max_limited_times}，请于{ok_time}后再试，自动换组终止"
+        if limit_info.daily_times == limit_info.daily_max_limited_times:
+            return None, f"已达到每日换防次数上限{limit_info.daily_max_limited_times}，自动换组终止"
+
+        limit_msg = ""
+        if limit_info.round_times:
+            limit_msg = f"{db.format_time(db.parse_time(limit_info.round_end_time))}刷新"
+
+        candidates = [i for i in range(len(groups)) if i != last_group] or list(range(len(groups)))
+        gi = random.choice(candidates)
+        last_group = gi
+
+        selected = groups[gi][:]
+        random.shuffle(selected)
+        deck_list = []
+        for i in range(3):
+            deck = DeckListData()
+            deck.deck_number = getattr(ePartyType, f"GRAND_ARENA_DEF_{i + 1}")
+            deck.unit_list = selected[i]
+            deck_list.append(deck)
+        deck_list.sort(key=lambda x: x.deck_number)
+        await client.deck_update_list(deck_list)
+
+        result_msg = (
+            f"已切换到第{gi + 1}组\n"
+            f"本轮换防次数{limit_info.round_times + 1}/{limit_info.round_max_limited_times}，{limit_msg}\n"
+            f"今日换防次数{limit_info.daily_times + 1}/{limit_info.daily_max_limited_times}"
+        )
+        return gi, result_msg
+
+    try:
+        while True:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=check_interval)
+                await botev.send(f"{alias} 收到终止信号，自动换组已停止，共执行换组{shuffle_count}次")
+                return
+            except asyncio.TimeoutError:
                 pass
-            if dt.now() >= deadline:  
-                await botev.send(f"{alias} 已到05:00，自动换组已强制终止，共执行换组{shuffle_count}次")  
-                client.deactivate()  
-                return                
-  
-            try:  
-                history_resp = await client.get_grand_arena_history()  
-                if history_resp.grand_arena_history_list:  
-                    new_attacks = []  
-                    for h in history_resp.grand_arena_history_list:  
-                        if h.log_id not in known_log_ids:  
-                            known_log_ids.add(h.log_id)  
-                            if not h.is_challenge:  
-                                opponent = h.opponent_user  
-                                attack_time = dt.fromtimestamp(h.versus_time)  
-                                new_attacks.append(f"{opponent.user_name}({opponent.viewer_id}) {attack_time} 被刺")  
-  
-                    if new_attacks:  
-                        attack_msg = "\n".join(new_attacks)  
-                        try:  
-                            result = await do_regroup()  
-                            if result[0] is None:  
-                                await botev.send(  
-                                    f"{alias} 检测到被刺记录：\n{attack_msg}\n"  
-                                    f"尝试立即换组但{result[1]}"  
-                                )  
-                                break  
-                            shuffle_count += 1  
-  
-                            await botev.send(  
-                                f"{alias} 检测到被刺记录：\n{attack_msg}\n"  
-                                f"已立即执行第{shuffle_count}次换组！\n"  
-                                f"{result[1]}\n"  
-                                f"正在下线并重新上线..."  
-                            )  
-  
-                            client.deactivate()  
-                            await client.activate()  
-                            if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:  
-                                await client.login()  
-  
-                            known_log_ids.clear()  
-                            history_resp2 = await client.get_grand_arena_history()  
-                            if history_resp2.grand_arena_history_list:  
-                                for h2 in history_resp2.grand_arena_history_list:  
-                                    known_log_ids.add(h2.log_id)  
-  
-                            await botev.send(f"{alias} 已重新上线，继续每2秒检测被刺")  
-  
-                        except Exception as e:  
-                            logger.error(f"pjjc自动换组被刺立即换组出错: {str(e)}")  
-                            await botev.send(  
-                                f"{alias} 检测到被刺记录：\n{attack_msg}\n"  
-                                f"立即换组出错: {str(e)[:200]}\n"  
-                                f"尝试下线并重新上线..."  
-                            )  
-                            try:  
-                                client.deactivate()  
-                                await client.activate()  
-                                if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:  
-                                    await client.login()  
-                                known_log_ids.clear()  
-                                history_resp_err = await client.get_grand_arena_history()  
-                                if history_resp_err.grand_arena_history_list:  
-                                    for h_err in history_resp_err.grand_arena_history_list:  
-                                        known_log_ids.add(h_err.log_id)  
-                            except:  
-                                await botev.send(f"{alias} 重新登录失败，自动换组终止")  
-                                break  
-  
-            except Exception as e:  
-                logger.error(f"pjjc自动换组检查被刺出错: {str(e)}")  
-                try:  
-                    if client.logged == eLoginStatus.NOT_LOGGED:  
-                        await client.login()  
-                except:  
-                    await botev.send(f"{alias} 重新登录失败，自动换组终止")  
-                    break  
-  
-        client.deactivate()  
-        await botev.send(f"{alias} pjjc自动换组已结束，共执行换组{shuffle_count}次")  
-  
-    except Exception as e:  
-        try:  
-            client.deactivate()  
-        except:  
-            pass  
-        await botev.send(f"{alias} pjjc自动换组异常终止: {str(e)[:300]}")  
-    finally:  
-        _auto_regroup_stop_events.pop(sender_qq, None)  
+            if _dt.now() >= deadline:
+                await botev.send(f"{alias} 已到05:00，自动换组已强制终止，共执行换组{shuffle_count}次")
+                return
+
+            # 清日常/定时任务优先：暂停让路，结束后继续
+            if cron_is_busy(token):
+                await botev.send(f"{alias} 检测到清日常/定时任务执行中，自动换组暂停，等待其结束后继续")
+                await wait_cron_idle(token)
+                baseline_inited = False
+                await botev.send(f"{alias} 清日常/定时任务已结束，自动换组继续")
+                continue
+
+            try:
+                async with usermgr.load(qid) as accmgr:
+                    async with accmgr.load(alias) as acc:
+                        client = acc.client
+                        await client.activate()
+                        try:
+                            if client.logged == eLoginStatus.NOT_LOGGED or not client.data.ready:
+                                await client.login()
+
+                            history_resp = await client.get_grand_arena_history()
+                            hlist = history_resp.grand_arena_history_list or []
+                            if not baseline_inited:
+                                for h in hlist:
+                                    known_log_ids.add(h.log_id)
+                                baseline_inited = True
+                            else:
+                                new_attacks = []
+                                for h in hlist:
+                                    if h.log_id not in known_log_ids:
+                                        known_log_ids.add(h.log_id)
+                                        if not h.is_challenge:
+                                            opponent = h.opponent_user
+                                            attack_time = _dt.fromtimestamp(h.versus_time)
+                                            new_attacks.append(f"{opponent.user_name}({opponent.viewer_id}) {attack_time} 被刺")
+
+                                if new_attacks:
+                                    attack_msg = "\n".join(new_attacks)
+                                    result = await do_regroup(client)
+                                    if result[0] is None:
+                                        await botev.send(
+                                            f"{alias} 检测到被刺记录：\n{attack_msg}\n"
+                                            f"尝试立即换组但{result[1]}"
+                                        )
+                                        break
+                                    shuffle_count += 1
+                                    await botev.send(
+                                        f"{alias} 检测到被刺记录：\n{attack_msg}\n"
+                                        f"已立即执行第{shuffle_count}次换组！\n"
+                                        f"{result[1]}\n"
+                                        f"正在下线并重新上线..."
+                                    )
+                                    known_log_ids.clear()
+                                    history_resp2 = await client.get_grand_arena_history()
+                                    for h2 in (history_resp2.grand_arena_history_list or []):
+                                        known_log_ids.add(h2.log_id)
+                                    await botev.send(f"{alias} 已重新上线，继续每2秒检测被刺")
+                        finally:
+                            client.deactivate()
+            except Exception as e:
+                logger.error(f"pjjc自动换组检测出错: {str(e)}")
+                if not baseline_inited:
+                    await botev.send(f"{alias} 自动换组初始化失败: {str(e)[:200]}")
+                    return
+
+        await botev.send(f"{alias} pjjc自动换组已结束，共执行换组{shuffle_count}次")
+    finally:
+        mark_pjjc_inactive(token)
+        _auto_regroup_stop_events.pop(sender_qq, None)
   
   
 @sv.on_fullmatch(f"{prefix}终止换组")  
