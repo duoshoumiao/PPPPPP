@@ -2108,6 +2108,13 @@ async def half_schedule_standalone(botev: BotEvent):
     import importlib  
     mod = importlib.import_module('.autopcr.module.modules.nologin', __package__)  
     HalfScheduleModule = mod.half_schedule  
+    # 新版 autopcr 把日程源清单从类属性 schedules 换成了静态方法 schedule_sources()，两种写法都兼容
+    if hasattr(HalfScheduleModule, 'schedule_sources'):
+        schedule_sources = HalfScheduleModule.schedule_sources()
+    else:
+        schedule_sources = getattr(HalfScheduleModule, 'schedules', None)
+    if not schedule_sources:
+        await botev.finish("当前 autopcr 版本的 nologin.py 里既没有 schedule_sources() 也没有 schedules，无法生成半月刊")  
   
     def fmt_time(t):  
         return db.parse_time(t).strftime("%Y/%m/%d %H:%M")  
@@ -2134,7 +2141,7 @@ async def half_schedule_standalone(botev: BotEvent):
     FILTER_KEYWORDS = ["*2.0", "玩家经验", "活动normal", "活动hard", "mana"]  
   
     schedules_data = defaultdict(list)  
-    for table, factory in HalfScheduleModule.schedules:  
+    for table, factory in schedule_sources:  
         for row in table.values():  
             schedule = factory(row)  
             if schedule.enabled:  
