@@ -848,8 +848,10 @@ class unit_set_unique_equip_growth(UnitController):
 
 @description('支持全部角色，装备星级-1表示不穿装备，自动拉等级指当前等级不足以穿装备或提升技能等级，将会提升角色等级，自动拉品级指当前品级不足以装备专武时，会提升角色品级，自动专武1指开专武2未开专武1时自动开专武1，使用原矿指装备不足时用原矿补充'
              '\n自动购买记忆碎片：专武1开专武/突破时记忆碎片不足，会先在大师店、女神店按需购买（仅购买该角色专武1实际缺少的数量）'
-             '\n等级升至上限：在当前升级条件下，升级至角色允许的等级上限（比如未突破角色升级至突破后等级，开启该选项可以升级至最大的未突破等级，避免升级失败）')
+             '\n等级升至上限：在当前升级条件下，升级至角色允许的等级上限（比如未突破角色升级至突破后等级，开启该选项可以升级至最大的未突破等级，避免升级失败）'
+             '\n一键升至上限：开启后忽略下方所有目标设置，直接按当前可达到的上限拉满等级、品级、装备星级、UB/S1/S2/EX技能和专武2，并强制开启自动拉等级、自动拉品级；专武1不会拉满，仍按「专武1等级」设置执行（设为0即不动专武1）')
 @name('拉角色练度')
+@booltype("unit_promote_all_to_max", "一键升至上限（除专武1）", False)
 @booltype("unit_promote_to_max_level", "等级升至上限", False)
 @booltype("unit_promote_unique2_when_fail_to_unique_equip2", "自动专武1", False)
 @booltype("unit_promote_buy_memory_when_fail_to_unique_equip", "自动购买记忆碎片", False)
@@ -878,12 +880,9 @@ class unit_promote(UnitController):
         self.client = client
         unit_list = self.get_config('unit_promote_units')
 
-        self.auto_level_up = bool(self.get_config('unit_promote_level_when_fail_to_equip_or_skill'))
-        self.auto_rank_up = bool(self.get_config('unit_promote_rank_when_fail_to_unique_equip'))
-        self.use_raw_ore = bool(self.get_config('unit_promote_rank_use_raw_ore'))
-        self.auto_unique1_slot = bool(self.get_config('unit_promote_unique2_when_fail_to_unique_equip2'))
-        self.auto_buy_memory = bool(self.get_config('unit_promote_buy_memory_when_fail_to_unique_equip'))
-        self.to_max_level = bool(self.get_config('unit_promote_to_max_level'))
+        all_to_max = bool(self.get_config('unit_promote_all_to_max'))
+        if all_to_max:
+            self._log("一键升至上限已开启：忽略目标设置，按当前上限拉满（专武1仍按「专武1等级」设置）")
 
         target_level = int(self.get_config('unit_promote_level'))
         target_promotion_rank = int(self.get_config('unit_promote_rank'))
@@ -900,15 +899,36 @@ class unit_promote(UnitController):
                 self.unit_id = int(unit_id)
                 self.unit
 
-                await self.promote(target_level = target_level, 
-                                   target_promote_rank = target_promotion_rank, 
-                                   target_equip_star = target_equip_star, 
-                                   target_skill_ub_level = target_skill_ub_level, 
-                                   target_skill_s1_level = target_skill_s1_level, 
-                                   target_skill_s2_level = target_skill_s2_level, 
-                                   target_skill_ex_level = target_skill_ex_level, 
-                                   target_unique1_level = target_unique1_level, 
-                                   target_unique2_level = target_unique2_level)
+                # 每个角色单独重置开关，避免上一个角色失败后影响后续角色
+                self.auto_level_up = bool(self.get_config('unit_promote_level_when_fail_to_equip_or_skill')) or all_to_max
+                self.auto_rank_up = bool(self.get_config('unit_promote_rank_when_fail_to_unique_equip')) or all_to_max
+                self.use_raw_ore = bool(self.get_config('unit_promote_rank_use_raw_ore'))
+                self.auto_unique1_slot = bool(self.get_config('unit_promote_unique2_when_fail_to_unique_equip2'))
+                self.auto_buy_memory = bool(self.get_config('unit_promote_buy_memory_when_fail_to_unique_equip'))
+                self.to_max_level = bool(self.get_config('unit_promote_to_max_level'))
+
+                if all_to_max:
+                    # 等级上限 = 玩家等级上限（已突破则再+10），品级、装备星级、技能、专武2 直接取游戏上限
+                    max_level = self.client.data.team_level + (10 if self.unit.exceed_stage else 0)
+                    await self.promote(target_level = max_level,
+                                       target_promote_rank = db.equip_max_rank,
+                                       target_equip_star = db.equip_max_rank_equip_star,
+                                       target_skill_ub_level = max_level,
+                                       target_skill_s1_level = max_level,
+                                       target_skill_s2_level = max_level,
+                                       target_skill_ex_level = max_level,
+                                       target_unique1_level = target_unique1_level,
+                                       target_unique2_level = db.unique_equipment_max_level[2])
+                else:
+                    await self.promote(target_level = target_level, 
+                                       target_promote_rank = target_promotion_rank, 
+                                       target_equip_star = target_equip_star, 
+                                       target_skill_ub_level = target_skill_ub_level, 
+                                       target_skill_s1_level = target_skill_s1_level, 
+                                       target_skill_s2_level = target_skill_s2_level, 
+                                       target_skill_ex_level = target_skill_ex_level, 
+                                       target_unique1_level = target_unique1_level, 
+                                       target_unique2_level = target_unique2_level)
             except Exception as e:
                 msg = f"拉{unit_id}练度失败: {e}"
                 logger.exception(msg)

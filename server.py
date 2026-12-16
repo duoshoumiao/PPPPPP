@@ -447,7 +447,7 @@ sv_help = f"""
 - {prefix}一键编队 1 1 [拉满] 队名1 星级角色1 星级角色2 ... 星级角色5 队名2 星级角色1 星级角色2 设置多队编队，一行一个队伍
 - {prefix}识图   用于提取图中队伍
 - {prefix}兑天井 卡池id 角色名 如 #兑天井 10283 火电  用 #卡池 获取ID  
-- {prefix}拉角色练度 1 1 1 1 1 1 5 5 5 5 5 5 0 0 可可萝     #代表 等级 品级 ub s1 s2 ex 装备(左上到右下) 专武1 专武2 角色名（不输入则全选）  可选开关：自动拉等级 自动拉品级 自动专武1 使用原矿 自动购买记忆碎片 等级升至上限
+- {prefix}拉角色练度 1 1 1 1 1 1 5 5 5 5 5 5 0 0 可可萝     #代表 等级 品级 ub s1 s2 ex 装备(左上到右下) 专武1 专武2 角色名（不输入则全选）  可选开关：自动拉等级 自动拉品级 自动专武1 使用原矿 自动购买记忆碎片 等级升至上限 一键升至上限（勾选后忽略前面数值，等级/品级/装备/技能/专武2直接拉满，专武1仍按数值）
 - {prefix}大富翁  自动跑大富翁
 - {prefix}商店购买 [上期|当期] 购买大富翁商店物品，默认购买当期
   示例：{prefix}商店购买 上期 | {prefix}商店购买所有 当期 （需要去批量运行里保存账号）
@@ -2326,6 +2326,7 @@ async def unit_promote(botev: BotEvent):
         "unit_promote_buy_memory_when_fail_to_unique_equip": False,  
         "unit_promote_unique2_when_fail_to_unique_equip2": False,  
         "unit_promote_to_max_level": False,  
+        "unit_promote_all_to_max": False,  
         "unit_promote_level": 1,  
         "unit_promote_rank": 1,  
         "unit_promote_skill_ub": 1,  
@@ -2350,6 +2351,7 @@ async def unit_promote(botev: BotEvent):
     config["unit_promote_buy_memory_when_fail_to_unique_equip"] = is_args_exist(msg, '自动购买记忆碎片')  
     config["unit_promote_unique2_when_fail_to_unique_equip2"] = is_args_exist(msg, '自动专武1')  
     config["unit_promote_to_max_level"] = is_args_exist(msg, '等级升至上限')  
+    config["unit_promote_all_to_max"] = is_args_exist(msg, '一键升至上限')  
   
     # 按顺序解析数值参数：等级 品级 ub s1 s2 ex  
     try:  
