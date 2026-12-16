@@ -189,13 +189,23 @@ class apiclient(Container["apiclient"]):
 
             self.active_server = (self.active_server + 1) % len(self.servers)
 
-            if "维护" in response.data.server_error.message:
+            # server_error.message 允许为 None（ErrorInfo.message 默认就是 None），
+            # 直接对它做 in 判断会抛 TypeError: argument of type 'NoneType' is not iterable，
+            # 把真正的接口错误掩盖掉，所以这里先做空值兜底。
+            error_message = response.data.server_error.message or ""
+
+            if "维护" in error_message:
                 try:
                     response.data.server_error.message = response.data.maintenance_message
+                    error_message = response.data.server_error.message or error_message
                 except:
                     pass
 
-            raise ApiException(response.data.server_error.message,
+            if not error_message:
+                error_message = (f"/{request.url} 请求失败，"
+                                 f"服务端未返回错误信息 (code={response.data_headers.result_code})")
+
+            raise ApiException(error_message,
                 response.data.server_error.status,
                 response.data_headers.result_code
             )

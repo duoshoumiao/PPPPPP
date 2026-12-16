@@ -1691,11 +1691,42 @@ class pjjc_back(Arena):
         except Exception as e:
             self._warn(f"竞技场建议调用失败：{e}")
             combo = None
-        if combo and all(all(unit.id in self.available_unit for unit in team.atk)
-                         and not (set(u.id for u in team.atk) & exclude)
-                         for team in combo):
+        # 逐队本地过滤：服务端不知道「练到 R7」这条本地约束，可能给出没练的队。
+        # combo[i] 与 defen[i] 一一对应；不再因为一队不合格就整组作废——
+        # 保住合格的队，只给缺的那支按它对应的防守队单独补搜，并保持顺序。
+        good_idx = {i for i, t in enumerate(combo or []) if
+                    all(u.id in self.available_unit for u in t.atk)
+                    and not (set(u.id for u in t.atk) & exclude)}
+        if combo and len(good_idx) == len(combo):
             self._log("竞技场建议给出 1 组无冲突进攻队")
             return [combo]
+        self._warn(f"竞技场建议 {len(defen)} 队里 {len(defen) - len(good_idx)} 队"
+                   f"含没练到 R7 或被排除的角色，尝试补搜")
+        used = set()
+        picked = {}
+        for i in good_idx:
+            picked[i] = combo[i]
+            used |= set(u.id for u in combo[i].atk)
+        for i in range(len(defen)):
+            if i in picked:
+                continue
+            try:
+                alt = await _arena_suggest_single(
+                    defen[i], sorted(used | exclude), want=2, loadout=loadout)
+            except Exception as e:
+                self._warn(f"竞技场建议第{i + 1}队补搜失败：{e}")
+                alt = []
+            pick = next((a for a in alt
+                         if all(u.id in self.available_unit for u in a.atk)
+                         and not (set(u.id for u in a.atk) & (used | exclude))), None)
+            if pick:
+                picked[i] = pick
+                used |= set(u.id for u in pick.atk)
+        if picked:
+            kept = [picked[i] for i in sorted(picked)]
+            self._log(f"竞技场建议给出 {len(kept)} 支进攻队"
+                      f"（{len(defen)} 队中保住 {len(kept)} 队）")
+            return [kept]
         self._warn("竞技场建议没有可用阵容，回退作业网查询")
         fallback = await ArenaQuery.get_multi_attack(self.available_unit, defen)
         return [combo_ for combo_ in fallback
