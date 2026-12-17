@@ -7,7 +7,7 @@ from .autopcr.constants import DAILY_ORDER_KEY
 
 from .autopcr.module.accountmgr import BATCHINFO, AccountBatch, TaskResultInfo
 from .autopcr.module.modulebase import eResultStatus
-from .autopcr.util.draw_table import outp_b64
+from .autopcr.util.draw_table import outp_b64, draw_table
 from .autopcr.http_server.httpserver import HttpServer
 from .autopcr.db.database import db
 from .autopcr.module.accountmgr import Account, AccountManager, instance as usermgr
@@ -411,6 +411,7 @@ sv_help = f"""
 - {prefix}日常报告 [0|1|2|3] 最近四次清日常报告
 - {prefix}定时日志 查看定时运行状态
 - {prefix}查角色 [昵称] 查看角色练度
+- {prefix}查box [昵称|所有] [角色...] [全角色|全部] [字段...] 查询角色练度（读缓存，不登录；所有=全部账号，全角色/全部=全部角色，字段不写=显示全部，详见 {prefix}查box 帮助）
 - {prefix}查缺角色 查看缺少的限定常驻角色
 - {prefix}查ex装备 [会战] 查看ex装备库存
 - {prefix}查探险编队 根据记忆碎片角色编队战力相当的队伍
@@ -785,6 +786,12 @@ def wrap_account(func):
 
         if alias == '所有':  
             del msg[0]  
+            # 给查box 解析器留个标记：本次是“全部账号”，未指定角色时默认查全部角色
+            if getattr(kwargs.get('tool'), 'key', '') == 'get_box_table':
+                try:
+                    botev._box_all_accounts = True
+                except Exception:
+                    pass
             apply = getattr(func, '_apply_all_accounts', None)  
             if apply is not None:  
                 results = []  
@@ -1522,11 +1529,29 @@ async def tool_used(botev: CQEvent, tool, config: Dict[str, str], acc, export: b
         else:
             # 仅对查公会深域进度工具生成图片
             if tool.key in ["find_clan_talent_quest", "get_box_table", "search_unit", "find_talent_quest", "one_click_ex_equip", "labyrinth_point_query", "get_my_support", "role_mission_get", "get_clan_support_unit"]:
-                # 生成深域进度图片
-                img = await drawer.draw_task_result(resp)
-                msg = f"{alias}"
-                msg += outp_b64(img)
-                await botev.send(msg)
+                if tool.key == "get_box_table":
+                    # 查box 返回嵌套表头（账号信息 + 每个角色一组字段），通用渲染画不出来，这里单独渲染
+                    imgs = _build_box_images(resp)
+                    if not imgs:
+                        # 无缓存 / 出错时没有表格数据，退回通用渲染（会把日志里的提示画出来）
+                        imgs = [await drawer.draw_task_result(resp)]
+                    total = len(imgs)
+                    # 全部账号/批量运行时 alias 是 BATCH_RUNNER，直接显示不好看
+                    title = "全部账号" if alias == BATCHINFO else f"{alias}"
+                    for idx, img in enumerate(imgs):
+                        msg = title
+                        if total > 1:
+                            msg += f"（{idx + 1}/{total}）"
+                        msg += outp_b64(img)
+                        await botev.send(msg)
+                        if idx + 1 < total:
+                            await asyncio.sleep(0.5)
+                else:
+                    # 生成深域进度图片
+                    img = await drawer.draw_task_result(resp)
+                    msg = f"{alias}"
+                    msg += outp_b64(img)
+                    await botev.send(msg)
             else:
                 # 其他工具保持原有文本处理逻辑
                 result_text = str(resp.log) if hasattr(resp, 'log') else str(resp)
@@ -2184,37 +2209,310 @@ async def half_schedule_standalone(botev: BotEvent):
             lines.append(f"    {msg}")  
     await send_llonebot_forward(botev, "半月刊", '\n'.join(lines))
 
+# ==================== 查box ====================
+# 字段关键词与 autopcr/module/modules/box.py 里 get_box_table 的 multichoice 选项保持一致
+BOX_FIELD_GROUPS = [
+    ("box_unit_info", "角色信息", ['星级', '等级', '品级', '装备', 'UB', 'S1', 'S2', 'EX', '剧情', '专武1', '专武2', '普碎数', '金碎数']),
+    ("box_role_info", "职能信息", ['职能券', '攻击型', '破防型', '增益型', '减益型', '强化型', '治疗型', '坦克型', '干扰型']),
+    ("box_talent_info", "属性信息", ['火深域', '水深域', '风深域', '光深域', '暗深域', '火属性', '水属性', '风属性', '光属性', '暗属性', '属性技能', '大师技能']),
+    ("box_user_info", "用户信息", ['名字', '钻石', '母猪石', '星球杯', '心碎', 'mana']),
+]
+# 字段关键词大小写不敏感（ub/ex/s1/s2/mana 等）
+BOX_FIELD_LOOKUP = {
+    field.upper(): (key, field)
+    for key, _, fields in BOX_FIELD_GROUPS
+    for field in fields
+}
+# 注意：第一个参数位置写「所有」会被 wrap_account 当成“全部账号”消费掉（与其它指令一致），
+# 所以这里保留 '所有' 只是兼容 `#查box 可可萝 所有` 这种写在后面的情况；全部角色请用 全角色/全部
+BOX_ALL_UNIT_KEYWORDS = ('全部', '全角色', '全部角色', '所有角色', '全box', '全BOX', '所有')
+BOX_COLUMN_LAYOUT_MAX_UNITS = 10  # 角色不超过该数量时：字段作行、角色作列
+BOX_PAGE_ROWS = 25                # 角色较多时：每张图最多显示多少个角色
+BOX_IMAGE_MAX_HEIGHT = 12000      # 多账号/多页上下拼接成一张图的最大高度，超过才分页
+
+
+def _box_usage() -> str:
+    lines = [
+        f"【查box 用法】{prefix}查box [账号昵称|所有] [角色名...] [全角色/全部] [字段...]",
+        f"数据来自缓存（不登录），过期请先发 {prefix}刷新box",
+        "",
+        "· 账号：不写=默认账号；写 所有=全部账号（与其它指令一致；不写角色时默认查全部角色）；也可写账号昵称",
+        "· 角色：可写多个角色名或昵称，如 可可萝 水电",
+        "· 全角色/全部：查询全部已解锁角色（数量多时自动分页出图）",
+        "· 提示：不写字段会带出「剧情」等超长列，图很大发送慢；只看练度建议写字段，如 星级 等级 品级 专武1",
+        "· 字段：可选；写了只显示写出的字段，不写则显示全部（与网页端默认一致）",
+        "",
+        "可查询字段：",
+    ]
+    for _, label, fields in BOX_FIELD_GROUPS:
+        lines.append(f"  {label}：{' '.join(fields)}")
+    lines += [
+        "",
+        "示例：",
+        f"  {prefix}查box 可可萝",
+        f"  {prefix}查box 可可萝 凯露 星级 等级 专武1",
+        f"  {prefix}查box 所有                        （全部账号的全部角色，图会很多）",
+        f"  {prefix}查box 全角色 星级 等级 专武1       （当前账号的全部角色）",
+        f"  {prefix}查box 所有 可可萝 星级 等级        （全部账号查可可萝）",
+        f"  {prefix}查box 所有 全角色 星级 等级        （全部账号×全部角色，图会很多）",
+        f"  {prefix}查box 可可萝 钻石 母猪石           （只查账号资源）",
+        f"  {prefix}导出查box 所有 可可萝 星级 等级    （导出为 Excel）",
+    ]
+    return "\n".join(lines)
+
+
+def _fmt_box_value(v) -> str:
+    if v is None or v == '':
+        return '-'
+    # 「剧情」这类字段是每行一个羁绊角色的多行文本；一行被撑成好几行高后，
+    # 几十个角色拼出来的图会暴涨到千万像素、单张几 MB，发送极慢，这里压成单行
+    s = str(v)
+    if '\n' in s or '\r' in s:
+        s = '、'.join(x.strip() for x in s.splitlines() if x.strip()) or '-'
+    return s
+
+
+def _parse_box_record(header, record: Dict):
+    """把一行数据拆成账号信息与角色练度
+
+    返回 (user_fields, user_values, unit_names, unit_fields, unit_values)
+      user_fields: 普通表头（昵称/状态/数据时间/钻石/深域...）
+      user_values: {字段: 值}
+      unit_names:  角色名列表（嵌套表头 dict 的 key）
+      unit_fields: 角色字段并集（保持出现顺序）
+      unit_values: {角色名: {字段: 值}}
+    """
+    user_fields = []
+    user_values = {}
+    unit_names = []
+    unit_fields = []
+    unit_values = {}
+    for h in header:
+        if isinstance(h, dict):
+            for unit_name, fields in h.items():
+                fields = [str(f) for f in (fields or []) if f]
+                name = str(unit_name)
+                if not fields or name in unit_values:
+                    continue
+                vals = record.get(unit_name)
+                if not isinstance(vals, dict):
+                    vals = {}
+                unit_names.append(name)
+                unit_values[name] = vals
+                for f in fields:
+                    if f not in unit_fields:
+                        unit_fields.append(f)
+        else:
+            key = str(h)
+            user_fields.append(key)
+            user_values[key] = record.get(h, '')
+    return user_fields, user_values, unit_names, unit_fields, unit_values
+
+
+def _pack_box_images(images: List[Image.Image], bg: str,
+                     max_height: int = BOX_IMAGE_MAX_HEIGHT, gap: int = 16) -> List[Image.Image]:
+    """把多张图上下拼成一张长图；超过 max_height 才分页"""
+    if not images:
+        return []
+    groups: List[List[Image.Image]] = []
+    cur: List[Image.Image] = []
+    cur_h = 0
+    for img in images:
+        add_h = img.height + (gap if cur else 0)
+        if cur and cur_h + add_h > max_height:
+            groups.append(cur)
+            cur, cur_h = [], 0
+            add_h = img.height
+        cur.append(img)
+        cur_h += add_h
+    if cur:
+        groups.append(cur)
+
+    out: List[Image.Image] = []
+    for group in groups:
+        w = max(i.width for i in group)
+        h = sum(i.height for i in group) + gap * (len(group) - 1)
+        canvas = Image.new('RGB', (w, h), bg)
+        y = 0
+        for i, img in enumerate(group):
+            if i:
+                y += gap
+            canvas.paste(img, (0, y))
+            y += img.height
+        out.append(canvas)
+    return out
+
+
+_BOX_FONT_CACHE = {}
+
+
+def _box_font(size: int):
+    """按字号取字体（带缓存）；全角色大表用 22 号字，图小很多、发送快"""
+    f = _BOX_FONT_CACHE.get(size)
+    if f is None:
+        try:
+            from PIL import ImageFont
+            f = ImageFont.truetype(drawer.font_path, size=size)
+        except Exception:
+            f = drawer.font
+        _BOX_FONT_CACHE[size] = f
+    return f
+
+
+def _build_box_images(resp) -> List[Image.Image]:
+    """把 get_box_table 的嵌套表头结果渲染成图片；没有表格数据时返回 []。
+
+    模块返回的 table 结构（单账号一行；「所有」全部账号时每个账号一行，并多出 昵称/状态 两列）：
+      header = ["数据时间", "钻石", ..., {"可可萝": ["星级", "等级", ...]}, {"凯露": [...]}, ...]
+      data   = [{"数据时间": ..., "钻石": ..., "可可萝": {"星级": ..., ...}, "凯露": {...}}, ...]
+    通用 draw_task_result 不支持这种嵌套表头，所以这里单独渲染。
+
+    多个账号会合并进同一张表格：字段作行，列名是「账号-角色」（单账号时就是角色名），
+    账号信息（昵称/状态/数据时间/钻石...）作为最上面几行；列数太多（如全角色）才改成
+    每个账号一段“角色 × 字段”竖表并上下拼成一张长图。
+    """
+    table = getattr(resp, 'table', None)
+    if not table or not table.header or not table.data:
+        return []
+    colors = drawer.color()
+    font = drawer.font
+    bg = colors.get('bg', 'white')
+
+    parsed = []
+    for record in table.data:
+        if not isinstance(record, dict):
+            continue
+        p = _parse_box_record(table.header, record)
+        if p[0] or p[2]:
+            parsed.append(p)
+    if not parsed:
+        return []
+
+    multi = len(parsed) > 1
+
+    # 1) 没选任何角色字段（只查账号资源）：一张“账号 × 字段”表
+    if not any(p[3] for p in parsed):
+        user_fields = []
+        for p in parsed:
+            for f in p[0]:
+                if f not in user_fields:
+                    user_fields.append(f)
+        rows = [[_fmt_box_value(p[1].get(f, '')) for f in user_fields] for p in parsed]
+        return [draw_table(rows, user_fields, font=font, colors=colors)]
+
+    # 2) 角色列：每个账号的每个角色一列，列名 = 账号-角色（单账号时就是角色名）
+    columns = []  # [(列名, 账号信息dict, 角色值dict)]
+    for p in parsed:
+        user_fields, user_values, unit_names, unit_fields, unit_values = p
+        acc = str(user_values.get('昵称', '')).strip() if multi else ''
+        for name in unit_names:
+            label = f"{acc}-{name}" if acc else name
+            columns.append((label, user_values, unit_values[name]))
+
+    unit_fields_all = []
+    user_fields_all = []
+    for p in parsed:
+        for f in p[0]:
+            if f not in user_fields_all:
+                user_fields_all.append(f)
+        for f in p[3]:
+            if f not in unit_fields_all:
+                unit_fields_all.append(f)
+
+    # 2a) 列数不多：所有账号合并成一张表（账号信息行 + 角色字段行，列=账号-角色）
+    if len(columns) <= BOX_COLUMN_LAYOUT_MAX_UNITS:
+        header_row = ["字段"] + [label for label, _, _ in columns]
+        rows = []
+        for f in user_fields_all:
+            rows.append([f] + [_fmt_box_value(uv.get(f, '')) for _, uv, _ in columns])
+        for f in unit_fields_all:
+            rows.append([f] + [_fmt_box_value(vals.get(f, '')) for _, _, vals in columns])
+        return [draw_table(rows, header_row, font=font, colors=colors)]
+
+    # 2b) 列数太多（例如“全角色”）：每个账号一段“角色 × 字段”竖表，上下拼成一张长图
+    #     角色很多时换 22 号字，整张图面积小 1/3 左右，编码/上传都快不少
+    page_font = _box_font(22) if len(columns) > 40 else font
+    images: List[Image.Image] = []
+    for p in parsed:
+        user_fields, user_values, unit_names, unit_fields, unit_values = p
+        info_rows = [[f, _fmt_box_value(user_values.get(f, ''))] for f in user_fields]
+        if info_rows:
+            images.append(draw_table(info_rows, ["项目", "内容"], font=font, colors=colors))
+        units = [(n, unit_values[n]) for n in unit_names]
+        for start in range(0, len(units), BOX_PAGE_ROWS):
+            chunk = units[start:start + BOX_PAGE_ROWS]
+            header_row = ["角色"] + unit_fields
+            rows = [[name] + [_fmt_box_value(vals.get(f, '')) for f in unit_fields] for name, vals in chunk]
+            images.append(draw_table(rows, header_row, font=page_font, colors=colors))
+    return _pack_box_images(images, bg)
+
+
 @register_tool("查box", "get_box_table")
 async def get_box_table(botev: BotEvent):
-    await botev.send("请稍等")
     msg = await botev.message()
-    box_all_unit = False
-    try:
-        box_all_unit = is_args_exist(msg, '所有')
-    except:
-        pass
+    # 先把参数拷出来再清空：msg 就是事件里的那个 list，
+    # 不清空的话后面的 check_final_args_be_empty 会报“未知的参数”
+    tokens = list(msg)
+    msg.clear()
+    all_accounts = bool(getattr(botev, '_box_all_accounts', False))
 
+    if any(t in ('帮助', '用法', '?', '？') for t in tokens):
+        await botev.finish(_box_usage())
+
+    box_all_unit = False
+    selected = {key: [] for key, _, _ in BOX_FIELD_GROUPS}
+    use_field_filter = False
     known_units = []
     unknown_units = []
-    while msg:
-        unit_name = msg[0]
-        unit = get_id_from_name(unit_name)
+    seen_units = set()
+
+    for token in tokens:
+        if token in BOX_ALL_UNIT_KEYWORDS:
+            box_all_unit = True
+            continue
+        field = BOX_FIELD_LOOKUP.get(token.upper())
+        if field:
+            key, canonical = field
+            use_field_filter = True
+            if canonical not in selected[key]:
+                selected[key].append(canonical)
+            continue
+        unit = get_id_from_name(token)
         if unit:
-            known_units.append(unit * 100 + 1)
+            unit_id = unit * 100 + 1
+            if unit_id not in seen_units:
+                seen_units.add(unit_id)
+                known_units.append(unit_id)
         else:
-            unknown_units.append(unit_name)
-        del msg[0]
+            unknown_units.append(token)
+
     if unknown_units:
-        await botev.finish(f"未知昵称{', '.join(unknown_units)}")
+        await botev.finish(
+            "无法识别：" + "、".join(unknown_units) +
+            f"\n（既不是角色名，也不是可查询字段；发送 {prefix}查box 帮助 查看用法）")
+
+    if all_accounts and not known_units:
+        # 「所有」= 全部账号；没指定角色时默认查全部角色
+        box_all_unit = True
 
     if not known_units and not box_all_unit:
-        await botev.finish("请指定角色或添加【所有】参数")
+        await botev.finish(_box_usage())
 
-    return {
+    if box_all_unit:
+        # 已经包含全部角色，再点名角色只会让模块把同一个角色输出两遍
+        known_units = []
+
+    await botev.send("请稍等")
+
+    config = {
         'box_unit': known_units,
-        'box_all_unit': box_all_unit
+        'box_all_unit': box_all_unit,
     }
-    
+    if use_field_filter:
+        # 只传选中的字段；没选中的类别传空列表，模块就不会再塞默认的全部字段
+        config.update(selected)
+    return config
+
 @register_tool("免费十连", "free_gacha")
 async def free_gacha(botev: BotEvent):
     await botev.send("请稍等")
