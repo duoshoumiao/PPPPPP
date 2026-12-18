@@ -180,15 +180,34 @@ class datamgr(BaseModel, Component[apiclient]):
             and db.is_quest_effective_scope_in_campaign(quest, campaign_id)
         return self.get_campaign_times(func)
 
-    def prepare_kana_pure_memory(self, unit_id: int, num: int) -> typing.Counter[ItemType]:
-        ret = Counter()
+    def get_kana_pure_memory_tokens(self, unit_id: int) -> typing.List[ItemType]:
+        """该角色（连同同 kana 的换装）共享的「纯净记忆」道具
+
+        unit_to_pure_memory 是从 unlock_rarity_6（六星解锁素材）反推出来的，
+        没有六星解锁记录的角色（偶像大师联动的未央/凛/卯月等）在里面查不到，
+        会被直接判成「纯净记忆不足」。这里用道具名「xxx的纯净记忆碎片」兜底。
+        """
+        tokens = []
         kana = db.unit_data[unit_id].kana
         for kana_id in db.unit_kana_ids[kana]:
-            if kana_id in db.unit_to_pure_memory:
-                token = db.unit_to_pure_memory[kana_id]
-                cnt = min(num, self.get_inventory(token))
-                ret[token] += cnt
-                num -= cnt
+            token = db.unit_to_pure_memory.get(kana_id)
+            if token is None and kana_id in db.unit_data:
+                token = db.pure_memory_by_name.get(db.unit_data[kana_id].unit_name)
+            if token is not None and token not in tokens:
+                tokens.append(token)
+        return tokens
+
+    def get_kana_pure_memory_count(self, unit_id: int) -> int:
+        return sum(self.get_inventory(token) for token in self.get_kana_pure_memory_tokens(unit_id))
+
+    def prepare_kana_pure_memory(self, unit_id: int, num: int) -> typing.Counter[ItemType]:
+        ret = Counter()
+        for token in self.get_kana_pure_memory_tokens(unit_id):
+            if num <= 0:
+                break
+            cnt = min(num, self.get_inventory(token))
+            ret[token] += cnt
+            num -= cnt
         if num > 0:
             return Counter()
         return ret

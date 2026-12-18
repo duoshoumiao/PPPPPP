@@ -1515,6 +1515,21 @@ class database():
         }
 
     @lazy_property
+    def pure_memory_by_name(self) -> Dict[str, ItemType]:
+        """按道具名反查纯净记忆：'未央（偶像大师）的纯净记忆碎片' -> (Item, 32126)
+
+        unit_to_pure_memory 是从 unlock_rarity_6（六星解锁素材）反推出来的，
+        没有六星解锁记录的角色（偶像大师联动等）在里面查不到，只能用道具名兜底。
+        """
+        suffix = '的纯净记忆碎片'
+        with self.dbmgr.session() as db:
+            return (
+                ItemDatum.query(db)
+                .where(lambda x: 32000 <= x.item_id < 33000 and x.item_name.endswith(suffix))
+                .to_dict(lambda x: x.item_name[: -len(suffix)], lambda x: (eInventoryType.Item, x.item_id))
+            )
+
+    @lazy_property
     def six_area(self) -> Dict[int, QuestDatum]:
         with self.dbmgr.session() as db:
             return (

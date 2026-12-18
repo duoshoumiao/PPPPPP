@@ -1,4 +1,5 @@
 #type: ignore
+from hoshino.config import RES_DIR
 from typing import List
 from .assetmgr import instance as assetmgr
 from ..constants import CACHE_DIR
@@ -45,7 +46,7 @@ class imagemgr:
         if path.exists():  
             return Image.open(path)  
         # 优先从 HoshinoBot priconne 本地资源目录读取  
-        hoshino_path = Path(r"C:\Resources\img\priconne\unit") / f"icon_unit_{unit}.png"  
+        hoshino_path = Path(RES_DIR + 'img/priconne/unit') / f"icon_unit_{unit}.png"  
         if hoshino_path.exists():  
             return Image.open(hoshino_path)  
         try:  

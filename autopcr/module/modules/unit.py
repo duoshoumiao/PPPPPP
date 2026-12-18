@@ -452,7 +452,8 @@ class UnitController(Module):
 
             items = self.client.data.prepare_kana_pure_memory(self.unit_id, pt)
             if not items:
-                raise AbortError(f"{self.unit_name}专武2升至{target_level}星所需同名纯净记忆不足{pt}片")
+                have = self.client.data.get_kana_pure_memory_count(self.unit_id)
+                raise AbortError(f"{self.unit_name}专武2升至{target_level}星所需同名纯净记忆不足{pt}片（当前持有{have}片）")
 
             mana = db.get_unique_equip_enhance_mana(2, current_enhancement_pt, target_pt)
             if not (await self.client.prepare_mana(mana)):
