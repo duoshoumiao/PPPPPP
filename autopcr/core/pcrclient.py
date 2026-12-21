@@ -1824,7 +1824,7 @@ class pcrclient(apiclient):
             (quest in db.tower_quest and self.data.tower_status and self.data.tower_status.cleared_floor_num >= db.tower_quest[quest].floor_num)
         )
 
-    async def quest_skip_aware(self, quest: int, times: int, recover: bool = False, is_total: bool = False) -> Tuple[List[InventoryInfo], int, bool]:
+    async def quest_skip_aware(self, quest: int, times: int, recover: typing.Union[bool, int] = False, is_total: bool = False) -> Tuple[List[InventoryInfo], int, bool]:
         if self.quest_skip_remaining is not None and self.quest_skip_remaining <= 0:
             raise AbortError("已达扫荡次数目标")
         name = db.get_quest_name(quest)
@@ -1873,7 +1873,10 @@ class pcrclient(apiclient):
         elif db.is_abyss_quest(quest):
             setattr(info, 'daily_limit', self.data.settings.abyss.daily_clear_limit_count)
 
-        if info.daily_limit and is_total:
+        # 关卡挑战次数庆典（免费翻倍）期间每日可挑战次数会临时增加，这里一并算上，免得被当成本日次数已用完
+        daily_limit = info.daily_limit + self.data.get_quest_challenge_num_campaign(quest) if info.daily_limit else 0
+
+        if daily_limit and is_total:
             times -= qinfo.daily_clear_count
         if self.quest_skip_remaining is not None:
             times = min(times, self.quest_skip_remaining)
@@ -1918,19 +1921,40 @@ class pcrclient(apiclient):
             return False, result
 
         no_stamina = False
-        if info.daily_limit:
-            max_times = ((self.data.recover_max_time(quest) if recover else 0) + 1) * info.daily_limit - qinfo.daily_clear_count
+        if daily_limit:
+            # recover 传 True 时按游戏允许的最大重置次数，传数字时按该次数重置（0 表示不重置）
+            if isinstance(recover, bool):
+                recover_times = self.data.recover_max_time(quest) if recover else 0
+            else:
+                recover_times = max(0, int(recover))
+                recover_limit = self.data.recover_max_time(quest)
+                if recover_limit >= 0:
+                    recover_times = min(recover_times, recover_limit)
+            # 今天已经重置过的次数要先扣掉，否则会在剩余次数刷完之后重复重置
+            used_recover = getattr(qinfo, 'daily_recovery_count', 0) or 0
+            recover_times = max(0, recover_times - used_recover)
+            max_times = (recover_times + 1) * daily_limit - qinfo.daily_clear_count
             times = min(times, max_times)
             if times <= 0:
                 raise SkipError(f"任务{name}已达最大次数")
-            remain = info.daily_limit * (qinfo.daily_recovery_count + 1) - qinfo.daily_clear_count
+            remain = daily_limit * (qinfo.daily_recovery_count + 1) - qinfo.daily_clear_count
+            recovered = 0
             while times > 0:
                 if remain == 0:
+                    if recovered >= recover_times:
+                        break
+                    # 体力不够刷完这一轮就不重置（重置了也没体力刷），例外是配置了氪体力且还有剩余次数
+                    per_cost = int(math.floor(info.stamina * (stamina_coefficient / 100)))
+                    need_times = min(times, daily_limit)
+                    can_buy_stamina = self.stamina_recover_cnt <= self.data.recover_stamina_exec_count
+                    if not can_buy_stamina and self.data.stamina < per_cost * need_times:
+                        break
                     if db.is_talent_quest(quest):
                         await self.talent_quest_recovery_challenge(db.get_talent_id_from_quest_id(quest))
                     else:
                         await self.recover_challenge(quest)
-                    remain = info.daily_limit
+                    recovered += 1
+                    remain = daily_limit
                 t = min(times, remain)
                 no_stamina, resp = await skip(t)
                 if no_stamina:

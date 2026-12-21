@@ -161,6 +161,43 @@ class datamgr(BaseModel, Component[apiclient]):
     def get_very_hard_quest_campaign_times(self) -> int:
         return self.get_campaign_times(db.is_very_hard_quest_campaign) // 1000
 
+    def get_quest_challenge_num_campaign(self, quest: int) -> int:
+        """关卡挑战次数庆典（免费翻倍）：每日可挑战次数额外增加的数量，没开庆典就是 0
+
+        目前只有困难图 / 极高难图有次数庆典；以后心碎、星球杯之类也出次数庆典的话，
+        在这里补上对应的 campaign 分类判定即可。
+        """
+        if db.is_hard_quest(quest):
+            func = db.is_hard_quest_challenge_num_campaign
+        elif db.is_very_hard_quest(quest):
+            func = db.is_very_hard_quest_challenge_num_campaign
+        else:
+            return 0
+        times = [db.get_campaign_times(campaign_id) for campaign_id in self.campaign_list
+                 if func(campaign_id) and db.is_level_effective_scope_in_campaign(self.team_level, campaign_id)]
+        if not times:
+            return 0
+        return int(max(times))
+
+    def get_quest_daily_limit(self, quest: int) -> int:
+        """关卡每日挑战次数上限（含次数庆典的加成），不限次数的关卡返回 0"""
+        info = db.quest_info.get(quest)
+        if info is None or not info.daily_limit:
+            return 0
+        return info.daily_limit + self.get_quest_challenge_num_campaign(quest)
+
+    def get_quest_remain_daily_times(self, quest: int) -> int:
+        """关卡今日还能免费挑战的次数（含次数庆典的加成，不含花钻重置），不限次数的关卡返回 0"""
+        limit = self.get_quest_daily_limit(quest)
+        if not limit:
+            return 0
+        qinfo = self.quest_dict.get(quest)
+        if qinfo is None and quest in db.quest_to_event:
+            # 活动图（如 hatsune 复刻）的挑战次数记录在活动关卡信息里
+            qinfo = self.hatsune_quest_dict.get(db.quest_to_event[quest].event_id, {}).get(quest)
+        clear_count = (qinfo.daily_clear_count or 0) if qinfo is not None else 0
+        return max(0, limit - clear_count)
+
     def get_dungeon_mana_campaign_times(self) -> int:
         return self.get_campaign_times(db.is_dungeon_mana_campaign) // 1000
 

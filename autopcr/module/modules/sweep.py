@@ -232,7 +232,8 @@ class investigate_sweep(Module):
         return index % quest_count  
   
     async def do_task(self, client: pcrclient):  
-        book_count = self.get_config(self.config_key(self.campaign_times(client)))  
+        book_count = self.get_config(self.config_key(self.campaign_times(client)))
+
         if book_count <= 0:  
             raise SkipError(f"{self.material_name()}扫荡本数为0")  
   
@@ -243,7 +244,7 @@ class investigate_sweep(Module):
         if not quests:  
             raise SkipError(f"没有已通关的{self.material_name()}关卡")  
   
-        max_book_count = len(quests) * 4  
+        max_book_count = len(quests) * 4
         planned_count = min(book_count, max_book_count)  
         if planned_count < book_count:  
             self._log(f"当前只有{len(quests)}本已通关，扫荡本数由{book_count}调整为{planned_count}")  
@@ -257,13 +258,14 @@ class investigate_sweep(Module):
                 break  
   
             quest = quests[self.pick_quest_index(len(quests), index)]  
-            daily_limit = max(1, quest.daily_limit)  
+            # 每「本」按关卡当前每日次数上限计算（含次数庆典的免费翻倍次数），重置后同样按该上限增加
+            daily_limit = max(1, client.data.get_quest_daily_limit(quest.quest_id))  
             target_count[quest.quest_id] = target_count.get(quest.quest_id, 0) + daily_limit  
             try:  
                 result, current_clear_count, no_stamina = await client.quest_skip_aware(  
                     quest.quest_id,  
                     target_count[quest.quest_id],  
-                    recover=True,  
+                    recover=True,
                     is_total=True,  
                 )  
             except SkipError:  
@@ -305,8 +307,8 @@ class xinsui_sweep(investigate_sweep):
         # 前9次按原逻辑从高到低轮询  
         if index < 9:  
             return index % quest_count  
-        # 超过9次的部分优先重置最高本：每本最多3次重置（共4轮），耗尽后再往下  
-        return min((index - 9) // 3, quest_count - 1)  
+        # 超过9次的部分优先重置最高本：每本最多3次重置（共4轮），耗尽后再往下
+        return min((index - 9) // 3, quest_count - 1)
   
     def quest_data(self) -> List[QuestDatum]:  
         return db.heart_piece_quest  

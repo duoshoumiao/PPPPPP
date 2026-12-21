@@ -2706,6 +2706,12 @@ class database():
     def is_very_hard_quest_campaign(self, campaign_id: int) -> bool:
         return self.campaign_schedule[campaign_id].campaign_category == eCampaignCategory.ITEM_DROP_AMOUNT_VERY_HARD
 
+    def is_hard_quest_challenge_num_campaign(self, campaign_id: int) -> bool:
+        return self.campaign_schedule[campaign_id].campaign_category == eCampaignCategory.CHALLENGE_NUM_HARD
+
+    def is_very_hard_quest_challenge_num_campaign(self, campaign_id: int) -> bool:
+        return self.campaign_schedule[campaign_id].campaign_category == eCampaignCategory.CHALLENGE_NUM_VERY_HARD
+
     def is_normal_quest_stamina_half_campaign(self, campaign_id: int) -> bool:
         return self.campaign_schedule[campaign_id].campaign_category == eCampaignCategory.HALF_STAMINA_NORMAL \
                 or self.campaign_schedule[campaign_id].campaign_category == eCampaignCategory.HALF_STAMINA_BOTH

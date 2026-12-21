@@ -227,6 +227,18 @@ class lazy_normal_sweep(Module):
 
 
 class simple_demand_sweep_base(Module):
+    # 次数不足时是否花钻重置次数
+    sweep_recover: bool = True
+    # 「重置次数」配置项的 key：配置了就用它的值（0 表示不重置），留空表示不提供该选项
+    sweep_recover_times_key: str = ''
+    # get_max_times 返回的次数是否包含今日已刷的次数（False 表示直接给「今日还能刷几次」）
+    sweep_is_total: bool = True
+
+    def get_sweep_recover(self) -> typing.Union[bool, int]:
+        '''花钻重置的次数：有「重置次数」选项就用选项值，否则按 sweep_recover'''
+        if self.sweep_recover_times_key:
+            return max(0, int(self.get_config(self.sweep_recover_times_key)))
+        return self.sweep_recover
 
     async def get_need_list(self, client: pcrclient) -> List[Tuple[ItemType, int]]: ...
     def get_need_quest(self, token: ItemType) -> List[QuestDatum]: ...
@@ -235,6 +247,7 @@ class simple_demand_sweep_base(Module):
     async def do_task(self, client: pcrclient):
 
         need_list = await self.get_need_list(client)
+        recover = self.get_sweep_recover()
 
         stop = False
         clean_cnt = Counter()
@@ -244,7 +257,7 @@ class simple_demand_sweep_base(Module):
                 for quest in self.get_need_quest(token):
                     max_times = self.get_max_times(client, quest.quest_id)
                     try:
-                        resp, clear_count, no_stamina = await client.quest_skip_aware(quest.quest_id, max_times, True, True)
+                        resp, clear_count, no_stamina = await client.quest_skip_aware(quest.quest_id, max_times, recover, self.sweep_is_total)
                         if clear_count:
                             clean_cnt[quest.quest_id] += clear_count
                         tmp.extend(resp) 
@@ -288,7 +301,11 @@ class simple_demand_sweep_base(Module):
 @name('智能刷hard图')
 @default(False)
 @tag_stamina_consume
+@inttype('hard_sweep_recover_times', '重置次数', 0, [0, 1])
 class smart_hard_sweep(simple_demand_sweep_base):
+    sweep_recover = False
+    sweep_recover_times_key = 'hard_sweep_recover_times'
+    sweep_is_total = False
 
     async def get_need_list(self, client: pcrclient) -> List[Tuple[ItemType, int]]:
         gap_limit = self.get_config('hard_sweep_gap_limit')
@@ -317,7 +334,8 @@ class smart_hard_sweep(simple_demand_sweep_base):
         return db.memory_hard_quest.get(token, [])
 
     def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        return 3
+        # 关卡当前剩余次数（含次数庆典的免费翻倍次数），是否重置看「重置次数」选项
+        return client.data.get_quest_remain_daily_times(quest_id)
 
 @singlechoice('shiori_sweep_gap_limit', "盈余阈值", 10, [0, 5, 10, 20])
 @conditional_not_execution("shiori_sweep_not_run_time", ["n3", 'n4及以上'])
@@ -446,7 +464,12 @@ def very_hard_priority_key(unit_id: int) -> int:
 @name('专二纯净碎片储备')
 @default(False)
 @tag_stamina_consume
+@inttype('very_hard_sweep_recover_times', '重置次数', 0, [0, 1])
 class mirai_very_hard_sweep(simple_demand_sweep_base):
+    sweep_recover = False
+    sweep_recover_times_key = 'very_hard_sweep_recover_times'
+    sweep_is_total = False
+
     async def get_need_list(self, client: pcrclient) -> List[Tuple[ItemType, int]]:
         pure_gap = client.data.get_pure_memory_demand_gap()
         target = Counter()
@@ -470,7 +493,8 @@ class mirai_very_hard_sweep(simple_demand_sweep_base):
         return ret
 
     def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        return 5 if db.is_shiori_quest(quest_id) else 3
+        # 关卡当前剩余次数（含次数庆典的免费翻倍次数），是否重置看「重置次数」选项
+        return client.data.get_quest_remain_daily_times(quest_id)
 
 class UniqueEquip1SPMemory():
     class Type(IntEnum):
@@ -544,7 +568,11 @@ class UniqueEquip1SPMemory():
 @name('专一SP碎片储备(H本)')
 @default(False)
 @tag_stamina_consume
+@inttype('mirai_sp1_h_sweep_recover_times', '重置次数', 0, [0, 1])
 class mirai_sp1_h_sweep(simple_demand_sweep_base):
+    sweep_recover = False
+    sweep_recover_times_key = 'mirai_sp1_h_sweep_recover_times'
+    sweep_is_total = False
 
     async def get_need_list(self, client: pcrclient) -> List[Tuple[ItemType, int]]:
         memory_gap = client.data.get_memory_demand_gap()
@@ -563,7 +591,8 @@ class mirai_sp1_h_sweep(simple_demand_sweep_base):
         return db.memory_hard_quest.get(token, [])
 
     def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        return 3
+        # 关卡当前剩余次数（含次数庆典的免费翻倍次数），是否重置看「重置次数」选项
+        return client.data.get_quest_remain_daily_times(quest_id)
 
 @conditional_not_execution("mirai_sp1_shiori_sweep_not_run_time", ["n3", 'n4及以上'])
 @conditional_execution1("mirai_sp1_shiori_sweep_run_time", ["无庆典"])
@@ -592,14 +621,15 @@ class mirai_sp1_shiori_sweep(simple_demand_sweep_base):
     def get_max_times(self, client: pcrclient, quest_id: int) -> int:
         return 5
 
-@singlechoice("vh_sweep_campaign_times", "庆典次数", 3, [0, 3, 6])
-@singlechoice("vh_sweep_times", "非庆典次数", 3, [0, 3, 6])
-@description('根据纯净碎片缺口智能刷vh图')
+@description('根据6星缺口智能刷vh图，刷取次数取关卡当前剩余次数（含次数庆典的免费翻倍次数），默认不重置')
 @name('智能刷very hard图')
 @default(True)
 @tag_stamina_consume
+@inttype('smart_very_hard_sweep_recover_times', '重置次数', 0, [0, 1])
 class smart_very_hard_sweep(simple_demand_sweep_base):
-    times: int = -1
+    sweep_recover = False
+    sweep_recover_times_key = 'smart_very_hard_sweep_recover_times'
+    sweep_is_total = False
 
     async def get_need_list(self, client: pcrclient) -> List[Tuple[ItemType, int]]:
         need_list = client.data.get_pure_memory_demand_gap()
@@ -613,12 +643,8 @@ class smart_very_hard_sweep(simple_demand_sweep_base):
         return db.pure_memory_quest.get(token, [])
 
     def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        if self.times == -1:
-            if not client.data.is_very_hard_quest_campaign():
-                self.times = self.get_config('vh_sweep_times')
-            else:
-                self.times = self.get_config('vh_sweep_campaign_times')
-        return self.times
+        # 关卡当前剩余次数（含次数庆典的免费翻倍次数），是否重置看「重置次数」选项
+        return client.data.get_quest_remain_daily_times(quest_id)
 
 class DIY_sweep(Module):
     warn = False
