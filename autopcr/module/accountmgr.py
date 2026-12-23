@@ -83,6 +83,10 @@ class UserData:
     clan: bool = False
     admin: bool = False
     disabled: bool = False
+    # 别名 -> 真实账号名，让「日常报告 涯」这类用简称/显示名的调用也能找到账号
+    alias_map: Dict[str, str] = field(default_factory=dict)
+    # 网页端「显示名称」同步过来的映射，单独存一份，避免被网页覆盖掉手动设置的别名
+    web_alias_map: Dict[str, str] = field(default_factory=dict)
 
 BATCHINFO = "BATCH_RUNNER"
 
@@ -423,6 +427,57 @@ class AccountManager:
     def validate_password(self, password: str) -> bool:
         return self.secret.password == password
 
+    def alias_map(self) -> Dict[str, str]:
+        """可用的别名映射（别名 -> 账号名），自动过滤指向已删除账号的失效项；手动设置的优先"""
+        accounts = set(self.accounts())
+        ret: Dict[str, str] = {}
+        for src in (self.secret.web_alias_map, self.secret.alias_map):
+            for k, v in src.items():
+                if v in accounts and k not in accounts and k != v:
+                    ret[k] = v
+        return ret
+
+    def resolve_alias(self, name: str) -> str:
+        """把别名解析成真实账号名，解析不到返回空串"""
+        if not name:
+            return ""
+        return self.alias_map().get(name, "")
+
+    def set_alias(self, alias: str, account: str) -> str:
+        """添加/更新手动别名，返回提示文案"""
+        if account not in self.accounts():
+            raise AccountException(f"没有找到账号【{account}】")
+        alias = (alias or '').strip()
+        if not alias or len(alias) > 64:
+            raise AccountException("别名长度不合法")
+        if re.search(r'\s', alias):
+            raise AccountException("别名不能包含空格")
+        if alias in self.accounts():
+            raise AccountException(f"【{alias}】本身就是账号名，不需要映射")
+        old = self.secret.alias_map.get(alias, '')
+        self.secret.alias_map[alias] = account
+        if old and old != account:
+            return f"✅ 别名【{alias}】已从【{old}】改为【{account}】"
+        return f"✅ 已添加映射：【{alias}】->【{account}】"
+
+    def remove_alias(self, alias: str) -> bool:
+        """删除别名（手动和网页同步的都删），返回是否存在过"""
+        removed = self.secret.alias_map.pop(alias, None) is not None
+        removed = self.secret.web_alias_map.pop(alias, None) is not None or removed
+        return removed
+
+    def set_web_aliases(self, aliases: Dict[str, str]):
+        """网页端显示名同步：整体覆盖网页来源的映射，非法/失效项直接丢弃"""
+        accounts = set(self.accounts())
+        cleaned: Dict[str, str] = {}
+        for k, v in (aliases or {}).items():
+            k, v = str(k).strip(), str(v).strip()
+            if not k or len(k) > 64 or re.search(r'\s', k):
+                continue
+            if v in accounts and k not in accounts and k != v:
+                cleaned[k] = v
+        self.secret.web_alias_map = cleaned
+
     def load(self, account: str = "", readonly = False, force_use_all: bool = False) -> Account:
         if not AccountManager.pathsyntax.fullmatch(account):
             raise AccountException(f'非法账户名{account}')
@@ -443,6 +498,10 @@ class AccountManager:
         if not AccountManager.pathsyntax.fullmatch(account):
             raise AccountException(f'非法账户名{account}')
         os.remove(self.path(account))
+        # 账号删了，指向它的别名也一并清掉
+        for amap in (self.secret.alias_map, self.secret.web_alias_map):
+            for k in [k for k, v in amap.items() if v == account]:
+                amap.pop(k, None)
 
     def delete_all_accounts(self):
         for account in self.accounts():

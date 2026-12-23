@@ -30,6 +30,43 @@ CACHE_HTTP_DIR = os.path.join(CACHE_DIR)
 PATH = os.path.dirname(os.path.abspath(__file__))
 static_path = os.path.join(PATH, 'ClientApp')
 
+# 注入首页的脚本：把网页上「点击名称修改」的显示名同步成服务端别名映射，QQ 指令也能用这个名字调用账号。
+# 放在服务端注入而不是写进 index.html，是为了客户端重新下载后不会丢。
+_ALIAS_SYNC_SCRIPT = """<script>
+(function () {
+  var PREFIX = 'autopcr_displayName_';
+  var last = null;
+  function collect() {
+    var map = {};
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var key = localStorage.key(i);
+        if (!key || key.indexOf(PREFIX) !== 0) continue;
+        var acc = key.slice(PREFIX.length);
+        var name = (localStorage.getItem(key) || '').trim();
+        if (name && name !== acc) map[name] = acc;
+      }
+    } catch (e) {}
+    return map;
+  }
+  function sync() {
+    var map = collect();
+    var raw = JSON.stringify(map);
+    if (raw === last) return;
+    fetch('/daily/api/account/aliases', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ aliases: map })
+    }).then(function (resp) {
+      if (resp.ok) last = raw;
+    }).catch(function () {});
+  }
+  window.addEventListener('load', sync);
+  setInterval(sync, 3000);
+})();
+</script>"""
+
 
 class HttpServer:
     def __init__(self, host = '0.0.0.0', port = 2, qq_mod = False):
@@ -289,6 +326,18 @@ class HttpServer:
         async def delete_account(accountmgr: AccountManager):
             accountmgr.delete_all_accounts()
             return "删除账号成功", 200
+
+        @self.api.route('/account/aliases', methods = ["PUT"])
+        @HttpServer.login_required()
+        @HttpServer.wrapaccountmgr()
+        async def put_account_aliases(accountmgr: AccountManager):
+            """网页端「显示名称」同步：把前端本地保存的显示名写成服务端别名映射"""
+            data = await request.get_json(silent = True) or {}
+            aliases = data.get("aliases") or {}
+            if not isinstance(aliases, dict):
+                return "参数错误", 400
+            accountmgr.set_web_aliases(aliases)
+            return "保存成功", 200
 
         @self.api.route('/account/sync', methods = ["POST"])
         @HttpServer.login_required()
@@ -1044,10 +1093,24 @@ data: {ret}\n\n'''
         @self.web.route("/", defaults={"path": ""})  
         @self.web.route("/<path:path>")  
         async def index(path):    
-            if os.path.exists(os.path.join(str(self.web.static_folder), path)):    
+            if path and path != 'index.html' and os.path.exists(os.path.join(str(self.web.static_folder), path)):    
                 return await send_from_directory(str(self.web.static_folder), path, mimetype=("text/javascript" if path.endswith(".js") else None))    
-            else:      
-                return await send_from_directory(str(self.web.static_folder), 'index.html')  
+            return self.render_index_html()  
+
+    def render_index_html(self):
+        """返回带了显示名同步脚本的首页，客户端重新下载覆盖后依然生效"""
+        path = os.path.join(str(self.web.static_folder), 'index.html')
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                html = f.read()
+        except Exception as e:
+            logger.exception(e)
+            return "index.html 读取失败", 500
+        if '</body>' in html:
+            html = html.replace('</body>', _ALIAS_SYNC_SCRIPT + '\n</body>', 1)
+        else:
+            html += _ALIAS_SYNC_SCRIPT
+        return html, 200, {"Content-Type": "text/html; charset=utf-8"}
   
     def run_forever(self, loop):  
         self.quart.register_blueprint(self.app)  

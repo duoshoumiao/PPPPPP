@@ -5,7 +5,7 @@ import math
 from .autopcr.model.custom import UnitAttribute 
 from .autopcr.constants import DAILY_ORDER_KEY
 
-from .autopcr.module.accountmgr import BATCHINFO, AccountBatch, TaskResultInfo
+from .autopcr.module.accountmgr import BATCHINFO, AccountBatch, TaskResultInfo, AccountException
 from .autopcr.module.modulebase import eResultStatus
 from .autopcr.util.draw_table import outp_b64, draw_table
 from .autopcr.http_server.httpserver import HttpServer
@@ -405,6 +405,7 @@ sv_help = f"""
 - {prefix}配置日常  查地址
 - {prefix}清日常 [昵称] 无昵称则默认账号
 - {prefix}设置默认账号 [昵称] 设置默认账号（不填昵称=查看当前）
+- {prefix}映射 [别名] [账号名] 给账号设别名，之后用别名也能调用（不填=查看当前映射，如：{prefix}映射 涯 涯、虹夏）
 - {prefix}清日常所有 清该qq号下所有号的日常
 指令格式： 命令 昵称 参数，下述省略昵称，<>表示必填，[]表示可选，|表示分割
 - {prefix}日常记录 查看清日常状态
@@ -810,7 +811,13 @@ def wrap_account(func):
             all = False
             del msg[0]
         elif alias not in accmgr.accounts():
-            alias = accmgr.default_account
+            # 先按别名映射解析（网页显示名 / 手动设置的别名）
+            resolved = accmgr.resolve_alias(alias)
+            if resolved:
+                alias = resolved
+                del msg[0]
+            else:
+                alias = accmgr.default_account
         else:
             del msg[0]
 
@@ -819,7 +826,7 @@ def wrap_account(func):
 
         if alias != BATCHINFO and alias not in accmgr.accounts():
             if alias:
-                await botev.finish(f"未找到昵称为【{alias}】的账号")
+                await botev.finish(f"未找到昵称为【{alias}】的账号（可发 {prefix}映射 查看/设置别名）")
             else:
                 await botev.finish(f"存在多账号且未找到默认账号，请指定昵称")
 
@@ -1137,6 +1144,8 @@ async def set_default_account_cmd(botev: BotEvent):
     async with usermgr.load(target_qq, readonly=True) as accmgr:
         accounts = list(accmgr.accounts())
         current = accmgr.default_account
+        # 支持用别名/网页显示名指定账号
+        alias = accmgr.resolve_alias(alias) or alias
 
     acc_str = "、".join(escape(a) for a in accounts) if accounts else "（无）"
 
@@ -1160,6 +1169,73 @@ async def set_default_account_cmd(botev: BotEvent):
         f"✅ 默认账号已设为【{escape(alias)}】\n"
         f"以后直接发 {prefix}清日常（不带昵称）就会用它"
     )
+
+@sv.on_prefix(f"{prefix}映射")
+@wrap_hoshino_event
+async def alias_map_cmd(botev: BotEvent):
+    """账号别名映射：让「日常报告 涯」这种用简称/网页显示名的调用也能找到账号。
+
+    用法：
+        {prefix}映射                     查看当前映射
+        {prefix}映射 涯 涯、虹夏          添加/更新（别名 -> 真实账号名）
+        {prefix}映射 删除 涯              删除映射
+    另外网页端「点击名称修改显示名」保存后也会自动同步到这里的别名。
+    """
+    target_qq = await botev.target_qq()
+    sender_qq = await botev.send_qq()
+    if sender_qq != target_qq and not await botev.is_admin():
+        await botev.finish("只有管理员可以操作他人账号")
+        return
+    if target_qq not in usermgr.qids():
+        await botev.finish(f"未找到{target_qq}的账号，请先发送 清日常创建")
+        return
+
+    msg = [m.strip() for m in await botev.message() if m.strip()]
+
+    async with usermgr.load(target_qq, readonly=True) as accmgr:
+        accounts = list(accmgr.accounts())
+        amap = accmgr.alias_map()
+    acc_str = "、".join(escape(a) for a in accounts) if accounts else "（无）"
+
+    if not msg:
+        if not amap:
+            await botev.finish(
+                f"当前没有任何映射\n账号列表：{acc_str}\n"
+                f"用法：{prefix}映射 别名 账号名（例：{prefix}映射 涯 涯、虹夏）"
+            )
+            return
+        lines = [f"{escape(k)} -> {escape(v)}" for k, v in amap.items()]
+        await botev.finish("当前映射（别名 -> 账号名）：\n" + "\n".join(lines) + f"\n账号列表：{acc_str}")
+        return
+
+    if msg[0] in ("删除", "取消", "移除"):
+        if len(msg) < 2:
+            await botev.finish(f"用法：{prefix}映射 删除 别名")
+            return
+        alias = msg[1]
+        async with usermgr.load(target_qq) as accmgr:
+            removed = accmgr.remove_alias(alias)
+        if not removed:
+            await botev.finish(f"没有找到别名【{escape(alias)}】")
+            return
+        await botev.finish(f"✅ 已删除映射【{escape(alias)}】")
+        return
+
+    if len(msg) < 2:
+        await botev.finish(
+            f"用法：{prefix}映射 别名 账号名\n"
+            f"例：{prefix}映射 涯 涯、虹夏\n账号列表：{acc_str}"
+        )
+        return
+
+    alias, account = msg[0], msg[1]
+    async with usermgr.load(target_qq) as accmgr:
+        try:
+            tip = accmgr.set_alias(alias, account)
+        except AccountException as e:
+            await botev.finish(f"{e}\n账号列表：{acc_str}")
+            return
+    await botev.finish(f"{tip}\n以后发 {prefix}日常报告 {escape(alias)} 等同于 {prefix}日常报告 {escape(account)}")
 
 @sv.on_prefix(f"{prefix}日常报告所有")  
 @wrap_hoshino_event  
@@ -4227,7 +4303,12 @@ async def daily_reorder(botev: BotEvent, accmgr: AccountManager):
         alias = BATCHINFO  
         del msg[0]  
     elif alias not in accmgr.accounts():  
-        alias = accmgr.default_account  
+        resolved = accmgr.resolve_alias(alias)  
+        if resolved:  
+            alias = resolved  
+            del msg[0]  
+        else:  
+            alias = accmgr.default_account  
     else:  
         del msg[0]  
   
