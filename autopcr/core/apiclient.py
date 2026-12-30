@@ -164,7 +164,7 @@ class apiclient(Container["apiclient"]):
         if r"source_ini/get_maintenance_status?format=json" == request.url and "store_url" in response0['data_headers']:
             match = search(r'(?<=gzlj_)(\d+\.\d+\.\d+)', response0['data_headers']["store_url"])
             if not match:
-                raise ValueError("无法解析版本号，请手动修改constants.py的default_ver")
+                raise ValueError("无法解析版本号，请手动修改constants.py的DEFAULT_APP_VERSION")
             version = match.group(1)
             self._headers['APP-VER'] = version
             refresh_headers(version)
@@ -176,18 +176,24 @@ class apiclient(Container["apiclient"]):
 
 
         if response.data and response.data.server_error:
-            logger.error(f'pcrclient: /{request.url} api failed={response.data_headers.result_code} {response.data.server_error}')
-            logger.error(f'{self.user_name} requested {request.__class__.__name__} at /{request.url}\n')
-            logger.error(json.dumps(self._headers, indent=4, ensure_ascii=False) + '\n')
-            logger.error(json.dumps(json.loads(request.json(by_alias=True)), indent=4, ensure_ascii=False) + '\n')
-            logger.error(f'response from {urlroot}\n')
-            logger.error(json.dumps(dict(resp.headers), indent=4, ensure_ascii=False) + '\n')
-            logger.error(json.dumps(response0, indent=4, ensure_ascii=False) + '\n')
+            result_code = response.data_headers.result_code
+            if result_code == 3114:
+                # 目标玩家未读点赞数已达上限，属正常游戏状态，只记一行警告，不打印整段请求/响应
+                logger.warning(f'pcrclient: /{request.url} api failed={result_code} {response.data.server_error}')
+            else:
+                logger.error(f'pcrclient: /{request.url} api failed={result_code} {response.data.server_error}')
+                logger.error(f'{self.user_name} requested {request.__class__.__name__} at /{request.url}\n')
+                logger.error(json.dumps(self._headers, indent=4, ensure_ascii=False) + '\n')
+                logger.error(json.dumps(json.loads(request.json(by_alias=True)), indent=4, ensure_ascii=False) + '\n')
+                logger.error(f'response from {urlroot}\n')
+                logger.error(json.dumps(dict(resp.headers), indent=4, ensure_ascii=False) + '\n')
+                logger.error(json.dumps(response0, indent=4, ensure_ascii=False) + '\n')
 
             if response.data_headers.result_code == 203:
                 raise PanicError(f"{response.data.server_error.message}")
 
-            self.active_server = (self.active_server + 1) % len(self.servers)
+            if result_code != 3114:
+                self.active_server = (self.active_server + 1) % len(self.servers)
 
             # server_error.message 允许为 None（ErrorInfo.message 默认就是 None），
             # 直接对它做 in 判断会抛 TypeError: argument of type 'NoneType' is not iterable，
