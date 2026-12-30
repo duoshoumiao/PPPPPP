@@ -2250,9 +2250,11 @@ class set_cb_support(Module):
                         equipped_names.append(f"槽{slot_id}: 已装备")  
                         continue  
   
+                    # 会战支援的 cb 槽只能穿【行会】会战EX装，普通/粉/彩装会被服务端拒绝
                     candidates = sorted(  
                         [ex for ex in client.data.ex_equips.values()  
                          if db.ex_equipment_data[ex.ex_equipment_id].category == ex_category  
+                         and db.is_clan_ex_equip((eInventoryType.ExtraEquip, ex.ex_equipment_id))  
                          and ex.serial_id not in use_ex_equip],  
                         key=lambda ex: (  
                             db.ex_equipment_data[ex.ex_equipment_id].clan_battle_equip_flag,  

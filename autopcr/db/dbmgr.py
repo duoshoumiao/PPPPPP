@@ -1,5 +1,5 @@
-import os, json, re
-from typing import Dict, Pattern, Tuple
+import os, json, re, time
+from typing import Dict, List, Pattern, Tuple
 from ..constants import CACHE_DIR, DATA_DIR
 from .assetmgr import assetmgr
 from sqlalchemy import create_engine
@@ -18,32 +18,107 @@ class dbmgr:
         self._dbpath = None
         self._engine = None
 
+    def _close_engine(self):
+        if self._engine is not None:
+            self._engine.dispose()
+            self._engine = None
+
+    def _quarantine(self):
+        """把损坏/未反哈希的库移出 glob 范围，避免下次启动再次选中它"""
+        if not self._dbpath or not os.path.exists(self._dbpath):
+            return
+        badpath = f'{self._dbpath}.bad.{int(time.time())}'
+        try:
+            os.replace(self._dbpath, badpath)
+            logger.warning(f'invalid db moved to {badpath}')
+        except OSError as e:
+            logger.error(f'failed to quarantine {self._dbpath}: {e}')
+
+    @staticmethod
+    def verify_db(path: str) -> Tuple[bool, List[str]]:
+        """校验数据库是否可读，且 ORM 声明的全部表与列都存在（即反哈希完整）"""
+        if not path or not os.path.isfile(path) or os.path.getsize(path) < 1024:
+            return False, ['数据库文件不存在或过小']
+        engine = create_engine(f'sqlite:///{path}')
+        try:
+            with engine.connect() as conn:
+                tables = {row[0] for row in conn.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )}
+                from .models import Base
+                problems: List[str] = []
+                missing_tables = sorted(set(Base.metadata.tables) - tables)
+                if missing_tables:
+                    problems.append(f"缺少 {len(missing_tables)} 张表: {', '.join(missing_tables[:5])}")
+                missing_cols: List[str] = []
+                for name, table in Base.metadata.tables.items():
+                    if name not in tables:
+                        continue
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    cols = {row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info({quoted})')}
+                    diff = sorted(set(table.columns.keys()) - cols)
+                    if diff:
+                        missing_cols.append(f"{name}.{', '.join(diff[:3])}")
+                if missing_cols:
+                    problems.append(f"缺少 {len(missing_cols)} 张表的列: {'; '.join(missing_cols[:5])}")
+                return not problems, problems
+        except Exception as e:
+            return False, [f'读取数据库失败: {e}']
+        finally:
+            engine.dispose()
+
+    async def _download_db(self, mgr: assetmgr, ver: int):
+        data = await mgr.db()
+        # 先写临时文件再原子改名，避免中途被打断时在最终路径上留下半截库
+        # 后缀不能是 .db，否则会被 db_start 的 glob 当成一个可用版本挑走
+        tmppath = f'{self._dbpath}.{os.getpid()}.tmp'
+        try:
+            with open(tmppath, 'wb') as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmppath, self._dbpath)
+        except OSError:
+            # 并发下别的进程可能已经落好同一版本，有完整的库可用就不必失败
+            if not os.path.exists(self._dbpath):
+                raise
+            logger.warning(f'db version {ver} was provided by another process')
+        finally:
+            if os.path.exists(tmppath):
+                os.remove(tmppath)
+        logger.info(f'db version {ver} updated')
+
     async def update_db(self, mgr: assetmgr):
         ver = mgr.ver
         self._dbpath = os.path.join(CACHE_DIR, 'db', f'{ver}.db')
-        if not os.path.exists(self._dbpath):
-            data = await mgr.db()
-            # 先写临时文件再原子改名，避免中途被打断时在最终路径上留下半截库
-            # 后缀不能是 .db，否则会被 db_start 的 glob 当成一个可用版本挑走
-            tmppath = f'{self._dbpath}.{os.getpid()}.tmp'
-            try:
-                with open(tmppath, 'wb') as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmppath, self._dbpath)
-            except OSError:
-                # 并发下别的进程可能已经落好同一版本，有完整的库可用就不必失败
-                if not os.path.exists(self._dbpath):
-                    raise
-                logger.warning(f'db version {ver} was provided by another process')
-            finally:
-                if os.path.exists(tmppath):
-                    os.remove(tmppath)
-            logger.info(f'db version {ver} updated')
+        self._close_engine()
+
+        if os.path.exists(self._dbpath):
+            ok, problems = self.verify_db(self._dbpath)
+            if ok:
+                self._engine = create_engine(f'sqlite:///{self._dbpath}')
+                self.ver = ver
+                logger.info(f'db version {ver} ready')
+                return
+            logger.warning(f'db version {ver} 校验失败 ({"; ".join(problems)})，隔离并重新下载')
+            self._quarantine()
+
+        await self._download_db(mgr, ver)
         self._engine = create_engine(f'sqlite:///{self._dbpath}')
         self.ver = ver
         self.unhash()
+
+        ok, problems = self.verify_db(self._dbpath)
+        if not ok:
+            logger.error(f'db version {ver} 反哈希后仍不完整 ({"; ".join(problems)})，隔离并重试一次')
+            self._close_engine()
+            self._quarantine()
+            await self._download_db(mgr, ver)
+            self._engine = create_engine(f'sqlite:///{self._dbpath}')
+            self.unhash()
+            ok, problems = self.verify_db(self._dbpath)
+            if not ok:
+                raise RuntimeError(f'db version {ver} 仍缺少数据表/列: {"; ".join(problems)}')
 
     def session(self) -> Session:
         return Session(self._engine)
@@ -87,6 +162,8 @@ class dbmgr:
             rows = conn.exec_driver_sql(
                 "SELECT rowid, type, name, tbl_name, sql FROM sqlite_master"
             ).fetchall()
+            if not rows:
+                raise ValueError('数据库为空或已损坏，无法反哈希')
 
             # 只改 schema 文本，不搬运数据行，故索引、触发器、视图原样保留；
             # rainbow 未覆盖的表/列不在映射里，自然保持原名

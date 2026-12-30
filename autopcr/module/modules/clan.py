@@ -1,7 +1,7 @@
 from ..modulebase import *
 from ..config import *
 from ...core.pcrclient import pcrclient
-from ...core.apiclient import apiclient
+from ...core.apiclient import apiclient, ApiException
 from ...model.error import *
 from ...model.enums import *
 from ...db.database import db
@@ -42,9 +42,18 @@ class clan_like(Module):
         info = clan.clan
         members = [(x.viewer_id, x.name) for x in info.members if x.viewer_id != client.viewer_id]
         if len(members) == 0: raise AbortError("nobody's home?")
-        rnd = random.choice(members)
-        await client.clan_like(rnd[0])
-        self._log(f"为【{rnd[1]}】点赞")
+        random.shuffle(members)
+        for viewer_id, name in members:
+            try:
+                await client.clan_like(viewer_id)
+            except ApiException as e:
+                # 3114: 目标玩家未读取的点赞数已达上限，无法继续点赞，换下一个成员重试
+                if e.result_code == 3114:
+                    continue
+                raise
+            self._log(f"为【{name}】点赞")
+            return
+        raise SkipError("公会成员未读点赞数均已达到上限，今日无法点赞。")
 
 @description('对某颜色缺口数量最多的装备发起请求')
 @name("装备请求")

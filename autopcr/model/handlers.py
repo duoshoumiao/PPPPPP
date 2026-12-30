@@ -1,15 +1,10 @@
-from pydantic.class_validators import make_generic_validator
-from pydantic.fields import ModelField
-from pydantic.validators import int_validator
 
-from ..model.custom import TalentQuestData
 from . import responses, sdkrequests
 from .common import *
 from .requests import *
 from ..core.datamgr import datamgr
 from ..db.database import db
 from .enums import eEventSubStoryStatus
-from typing import Optional
 
 def handles(cls):
     cls.__base__.update = cls.update
@@ -330,18 +325,6 @@ class ShopBuyResponse(responses.ShopBuyResponse):
 
 
 @handles
-class ShopBuyMultipleResponse(responses.ShopBuyMultipleResponse):
-    async def update(self, mgr: datamgr, request):
-        if self.user_gold:
-            mgr.gold = self.user_gold
-        if self.purchase_list:
-            for item in self.purchase_list:
-                mgr.update_inventory(item)
-        if self.item_data:
-            for item in self.item_data:
-                mgr.update_inventory(item)
-
-@handles
 class ShopBuyBulkResponse(responses.ShopBuyBulkResponse):
     async def update(self, mgr: datamgr, request):
         if self.user_gold:
@@ -398,12 +381,13 @@ class RoomMultiGiveGiftResponse(responses.RoomMultiGiveGiftResponse):
 
 
 @handles
-class RoomLevelUpStartResponse(responses.RoomLevelUpStartResponse):
+class RoomMultiLevelUpResponse(responses.RoomMultiLevelUpResponse):
     async def update(self, mgr: datamgr, request):
-        if self.user_gold:
-            mgr.gold = self.user_gold
-        if self.item_data:
-            for item in self.item_data:
+        if self.stamina_info:
+            mgr.stamina = self.stamina_info.user_stamina
+            mgr.stamina_full_recovery_time = self.stamina_info.stamina_full_recovery_time
+        for items in (self.reward_list, self.item_data):
+            for item in items or []:
                 mgr.update_inventory(item)
 
 
@@ -926,13 +910,14 @@ class SpecialDungeonEnterAreaResponse(responses.SpecialDungeonEnterAreaResponse)
 
 @handles
 class DungeonResetResponse(responses.DungeonResetResponse):
-    async def update(self, mgr: datamgr, request):
+    async def update(self, mgr: datamgr, request: DungeonResetRequest):
         mgr.dungeon_area_id = 0
-        type = self.dungeon_area[0].dungeon_type
-        for count in self.rest_challenge_count:
-            if count.dungeon_type == type:
-                mgr.dungeon_avaliable = count.count > 0
-                break
+        area = db.dungeon_area.get(request.dungeon_area_id)
+        if area:
+            mgr.dungeon_avaliable = any(
+                count.dungeon_type == area.dungeon_type and count.count > 0
+                for count in self.rest_challenge_count or []
+            )
 
 @handles
 class DungeonEnterAreaResponse(responses.DungeonEnterAreaResponse):
@@ -1721,50 +1706,3 @@ class UnitRoleGachaExecResponse(responses.UnitRoleGachaExecResponse):
 #         original_dict['action_type'] = {"value__": self.action_type.value}
 #     return original_dict
 # TravelStartRequest.dict = custom_dict
-
-HatsuneTopResponse.__annotations__['event_status'] = HatsuneEventStatus
-HatsuneTopResponse.__fields__['event_status'].type_ = Optional[HatsuneEventStatus]
-HatsuneTopResponse.__fields__['event_status'].outer_type_ = Optional[HatsuneEventStatus]
-HatsuneTopResponse.__fields__['event_status'].annotation = HatsuneEventStatus
-HatsuneTopResponse.__fields__['event_status'].shape = 1 # singleton
-
-DungeonUnit.__annotations__['skill_limit_counter'] = int
-DungeonUnit.__fields__['skill_limit_counter'].type_ = Optional[int]
-DungeonUnit.__fields__['skill_limit_counter'].outer_type_ = Optional[int]
-DungeonUnit.__fields__['skill_limit_counter'].validators = [make_generic_validator(int_validator)] # singleton
-DungeonUnit.__fields__['skill_limit_counter'].annotation = int
-DungeonUnit.__fields__['skill_limit_counter'].sub_fields = None 
-DungeonUnit.__fields__['skill_limit_counter'].shape = 1 # singleton
-
-CaravanCoinShopData.__annotations__['season_id'] = Optional[int]
-field = ModelField.infer(
-    name='season_id',
-    value=None,
-    annotation=int,
-    class_validators=None,
-    config=CaravanCoinShopData.__config__,
-)
-CaravanCoinShopData.__fields__['season_id'] = field
-setattr(CaravanCoinShopData, 'season_id', None)
-
-ExtraEquipSlot.__annotations__['slot'] = Optional[int]
-field = ModelField.infer(
-    name='slot',
-    value=None,
-    annotation=int,
-    class_validators=None,
-    config=ExtraEquipSlot.__config__,
-)
-ExtraEquipSlot.__fields__['slot'] = field
-setattr(ExtraEquipSlot, 'slot', None)
-
-ProfileQuestInfo.__annotations__['talent_quest'] = Optional[List[TalentQuestData]]
-field = ModelField.infer(
-    name='talent_quest',
-    value=None,
-    annotation=List[TalentQuestData],
-    class_validators=None,
-    config=ProfileQuestInfo.__config__,
-)
-ProfileQuestInfo.__fields__['talent_quest'] = field
-setattr(ProfileQuestInfo, 'talent_quest', None)

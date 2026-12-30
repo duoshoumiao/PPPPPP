@@ -449,6 +449,8 @@ unique_equip_2_pure_memory_id = [
         119901, # 但丁
         119201, # 圣诞奶牛
         119301, # 圣诞妹弓
+        114701, # 512
+        115001, # 春花
 ]
 # 「专二纯净碎片储备」的角色顺序 = 全局刷取优先级表，智能刷图按这张表排先后
 very_hard_priority_rank = {unit: i for i, unit in enumerate(unique_equip_2_pure_memory_id)}

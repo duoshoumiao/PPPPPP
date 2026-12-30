@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 from .dbmgr import dbmgr
 from .methods import *
 from .models import *
+from sqlalchemy.exc import SQLAlchemyError
 from ..util.linq import flow
 from queue import SimpleQueue
 from .constdata import extra_drops
@@ -2636,11 +2637,10 @@ class database():
     def is_talent_material(self, item: ItemType) -> bool:
         return item[0] == eInventoryType.Item and item[1] >= 25011 and item[1] < 25103
 
-    def is_room_item_level_upable(self, team_level: int, item: RoomUserItem, now: int) -> bool:
-        return (item.room_item_level < self.room_item[item.room_item_id].max_level and 
+    def is_room_item_level_upable(self, team_level: int, item: RoomUserItem) -> bool:
+        return (item.room_item_level < self.room_item[item.room_item_id].max_level and
                 item.room_item_level in self.room_item_detail[item.room_item_id] and
-                team_level >= self.room_item_detail[item.room_item_id][item.room_item_level].lvup_trigger_value and 
-                (item.level_up_end_time is None or item.level_up_end_time < now))
+                team_level >= self.room_item_detail[item.room_item_id][item.room_item_level].lvup_trigger_value)
 
     def is_normal_quest(self, quest_id: int) -> bool:
         return quest_id // 1000000 == 11
@@ -2914,34 +2914,41 @@ class database():
             CharaFortuneSchedule, LoginBonusDatum, SeasonpassFoundation,
         )
 
-        # (来源表, 工厂)；与半月刊原 schedule_sources 清单一致（顺序即渲染组内顺序）
+        # (来源表名, 工厂)；与半月刊原 schedule_sources 清单一致（顺序即渲染组内顺序）
+        # 用属性名延迟取值：单个数据源缺表时只跳过该源，不会让整个日程接口 500
         sources = [
-            (self.clan_battle_period, lambda x: ClanBattlePeriod(x.start_time, x.end_time, "公会战")),
-            (self.clan_battle_period, lambda x: ClanBattlePeriod(x.result_start, x.result_end, "公会战排名公示")),
-            (self.secret_dungeon_schedule, lambda x: SecretDungeonSchedule(x.start_time, x.end_time, "特别地下城")),
-            (self.seasonpass_foundation, lambda x: SeasonpassFoundation(x.name, x.start_time, x.end_time, "季卡")),
-            (self.gacha_data, lambda x: GachaDatum(x.gacha_id, x.exchange_id, x.start_time, x.end_time, "扭蛋")),
-            (self.campaign_schedule, lambda x: CampaignSchedule(x.id, x.campaign_category, x.value, x.start_time, x.end_time, "庆典")),
-            (self.campaign_free_gacha, lambda x: CampaignFreegacha(x.campaign_id, x.start_time, x.end_time, "免费十连")),
-            (self.hatsune_schedule, lambda x: HatsuneSchedule(x.event_id, x.start_time, x.end_time, "活动")),
-            (self.seven_schedule, lambda x: HatsuneSchedule(x.event_id, x.start_time, x.end_time, "活动")),
-            (self.mre_schedule, lambda x: MreScheduleInfo(x.mre_id, x.start_time, x.end_time, "活动")),
-            (self.tower_schedule, lambda x: TowerSchedule(x.start_time, x.end_time, "露娜塔")),
-            (self.tdf_schedule, lambda x: TdfSchedule(x.start_time, x.end_time, "次元断层")),
-            (self.chara_fortune_schedule, lambda x: CharaFortuneSchedule(x.name, x.start_time, x.end_time, "赛马")),
-            (self.login_bonus_data, lambda x: LoginBonusDatum(x.name, x.start_time, x.end_time, "登录奖励")),
-            (self.colosseum_schedule_data, lambda x: ColosseumScheduleData(x.start_time, x.end_time, "斗技场")),
-            (self.caravan_schedule, lambda x: CaravanSchedule(x.season_id, x.start_time, x.end_time, "驾车游")),
-            (self.dome_schedule_data, lambda x: DomeScheduleData(x.start_time, x.end_time, "新斗技场")),
-            (self.abyss_schedule, lambda x: AbyssSchedule(x.talent_id, x.start_time, x.end_time, "深渊讨伐战")),
+            ("clan_battle_period", lambda x: ClanBattlePeriod(x.start_time, x.end_time, "公会战")),
+            ("clan_battle_period", lambda x: ClanBattlePeriod(x.result_start, x.result_end, "公会战排名公示")),
+            ("secret_dungeon_schedule", lambda x: SecretDungeonSchedule(x.start_time, x.end_time, "特别地下城")),
+            ("seasonpass_foundation", lambda x: SeasonpassFoundation(x.name, x.start_time, x.end_time, "季卡")),
+            ("gacha_data", lambda x: GachaDatum(x.gacha_id, x.exchange_id, x.start_time, x.end_time, "扭蛋")),
+            ("campaign_schedule", lambda x: CampaignSchedule(x.id, x.campaign_category, x.value, x.start_time, x.end_time, "庆典")),
+            ("campaign_free_gacha", lambda x: CampaignFreegacha(x.campaign_id, x.start_time, x.end_time, "免费十连")),
+            ("hatsune_schedule", lambda x: HatsuneSchedule(x.event_id, x.start_time, x.end_time, "活动")),
+            ("seven_schedule", lambda x: HatsuneSchedule(x.event_id, x.start_time, x.end_time, "活动")),
+            ("mre_schedule", lambda x: MreScheduleInfo(x.mre_id, x.start_time, x.end_time, "活动")),
+            ("tower_schedule", lambda x: TowerSchedule(x.start_time, x.end_time, "露娜塔")),
+            ("tdf_schedule", lambda x: TdfSchedule(x.start_time, x.end_time, "次元断层")),
+            ("chara_fortune_schedule", lambda x: CharaFortuneSchedule(x.name, x.start_time, x.end_time, "赛马")),
+            ("login_bonus_data", lambda x: LoginBonusDatum(x.name, x.start_time, x.end_time, "登录奖励")),
+            ("colosseum_schedule_data", lambda x: ColosseumScheduleData(x.start_time, x.end_time, "斗技场")),
+            ("caravan_schedule", lambda x: CaravanSchedule(x.season_id, x.start_time, x.end_time, "驾车游")),
+            ("dome_schedule_data", lambda x: DomeScheduleData(x.start_time, x.end_time, "新斗技场")),
+            ("abyss_schedule", lambda x: AbyssSchedule(x.talent_id, x.start_time, x.end_time, "深渊讨伐战")),
         ]
 
         entries: List[dict] = []
         counters: Counter = Counter()
         order = 0
-        for table, factory in sources:
+        for prop_name, factory in sources:
+            try:
+                table = getattr(self, prop_name)
+                rows = list(table.items())
+            except SQLAlchemyError as e:
+                logger.warning(f'schedule_entries: 数据源 {prop_name} 读取失败，已跳过: {e}')
+                continue
             # key 生成必须在 enabled 过滤之前：行从 enabled 转 disabled 时，后续行 #n 不得漂移
-            for row_key, row in table.items():
+            for row_key, row in rows:
                 schedule = factory(row)
                 # key = 语义类别 + 行主键（dict 键即行主键，不取 name 等文本列——防改名/含分隔符导致 key 漂移）
                 base_key = ':'.join([schedule.description, str(row_key)])

@@ -125,7 +125,7 @@ class apiclient(Container["apiclient"]):
         except:
             raise NetworkException
 
-        cls = request.__class__.__orig_bases__[0].__args__[0]
+        cls = request.response_type
 
         response1 = apiclient._no_null_key(response0)
 
