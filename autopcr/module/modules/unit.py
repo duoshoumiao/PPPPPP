@@ -1,3 +1,4 @@
+import random
 from collections import Counter
 from typing import Set
 
@@ -835,6 +836,177 @@ class unit_skill_level_up(UnitController):
             else:
                 self._log(f"所有技能均等于角色等级{self.unit.unit_level}级，需提升角色等级")
                 await self.unit_level_up_aware(self.unit.unit_level + 1)
+
+@description('完成每日任务「进行以下任意强化1次：角色技能、装备★、公主骑士强化」（mission_condition 6019）'
+             '\n会自动查找当前生效的该日常，从下方所选角色中随机抽取一个做同步强化（只走同步免费强化，不消耗任何材料）；'
+             '抽到的角色已达同步上限时顺延尝试下一个，全部失败则中止')
+@name('完成任意强化任务')
+@unitlist("daily_any_enhance_units", "强化角色")
+@default(False)
+class daily_any_enhance(UnitController):
+
+    # 每日任务「任意强化」的 mission_condition（描述为「进行以下任意强化1次…」）
+    ANY_ENHANCE_MISSION_CONDITION = 6019
+    ANY_ENHANCE_DESC_KEYWORD = "任意强化"
+
+    # 本模块只允许同步（免费）强化，禁止走消耗材料的分支
+    async def unit_level_up(self, target_level: int, free: bool):
+        if not free:
+            raise AbortError(f"{self.unit_name}升至{target_level}级不在同步免费范围内")
+        await super().unit_level_up(target_level, free)
+
+    async def unit_promotion_up(self, target_promotion_level: int, free: bool):
+        if not free:
+            raise AbortError(f"{self.unit_name}升至品级{target_promotion_level}不在同步免费范围内")
+        await super().unit_promotion_up(target_promotion_level, free)
+
+    async def unit_equip_slot(self, equip_id: int, slot_num: int, free: bool):
+        if not free:
+            raise AbortError(f"{self.unit_name}{slot_num}位装备{db.get_equip_name(equip_id)}不在同步免费范围内")
+        await super().unit_equip_slot(equip_id, slot_num, free)
+
+    async def unit_equip_enhance(self, equip_id: int, slot_num: int, enhancement_level: int, free: bool):
+        if not free:
+            raise AbortError(f"{self.unit_name}{slot_num}位装备{db.get_equip_name(equip_id)}强化至{enhancement_level}星级不在同步免费范围内")
+        await super().unit_equip_enhance(equip_id, slot_num, enhancement_level, free)
+
+    async def unit_skill_up(self, location: eSkillLocationCategory, target_level: int, current_level: int, free: bool):
+        if not free:
+            raise AbortError(f"{self.unit_name}技能{self.skill_name[location]}升至{target_level}级不在同步免费范围内")
+        await super().unit_skill_up(location, target_level, current_level, free)
+
+    def _counting_state(self):
+        """会计入该日常的强化状态：技能等级 与 装备星级"""
+        unit = self.unit
+        return (
+            tuple(skill.skill_level for skill in unit.union_burst + unit.main_skill + unit.ex_skill),
+            tuple((equip.is_slot, equip.enhancement_level) for equip in unit.equip_slot),
+        )
+
+    @staticmethod
+    def _counted_enhance_happened(before, after) -> bool:
+        before_skill, before_equip = before
+        after_skill, after_equip = after
+        if after_skill != before_skill:
+            return True
+        for (b_slot, b_star), (_, a_star) in zip(before_equip, after_equip):
+            if b_slot and a_star > b_star:  # 已装备装备的星级提升
+                return True
+            if not b_slot and a_star > 0:   # 新穿上的装备直接强化出了星级
+                return True
+        return False
+
+    def _active_missions(self):
+        return [
+            mission for mission in db.get_active_daily_missions()
+            if mission.mission_condition == self.ANY_ENHANCE_MISSION_CONDITION
+            or self.ANY_ENHANCE_DESC_KEYWORD in (mission.description or '')
+        ]
+
+    async def synchro_enhance(self):
+        """按当前同步上限对该角色做同步强化（只走免费路径），返回是否完成了计入日常的强化"""
+        self.auto_level_up = True
+        self.auto_rank_up = True
+        self.auto_unique1_slot = False
+        self.auto_buy_memory = False
+        self.use_raw_ore = False
+        self.to_max_level = False
+
+        limit = await self.is_growth_unit()
+        if not limit:
+            raise AbortError(f"{self.unit_name}没有可用的同步强化")
+
+        before = self._counting_state()
+        errors = []
+
+        async def step(name, coro):
+            try:
+                await coro
+            except Exception as e:
+                errors.append(f"{name}: {e}")
+                logger.exception(f"{self.unit_name}{name}失败: {e}")
+
+        if limit.unit_level is not None and self.unit.unit_level < limit.unit_level:
+            await step("等级", self.unit_level_up_aware(limit.unit_level))
+
+        if limit.promotion_level is not None and self.unit.promotion_level < limit.promotion_level:
+            await step("品级", self.unit_promotion_up_aware(limit.promotion_level))
+
+        # 品级同步后再穿装备/强化星级（equipment_* 与槽位的映射同 unit_promotion_up_aware 保持一致）
+        if limit.promotion_level is not None and self.unit.promotion_level >= limit.promotion_level:
+            raw_pos = [6, 4, 2, 5, 3, 1]
+            equip_pos = sorted(raw_pos, key=lambda x: (-self.unit.equip_slot[x - 1].is_slot, raw_pos.index(x)))
+            for i in range(6):
+                rp = raw_pos[i]
+                ep = equip_pos[i]
+                up = getattr(limit, f"equipment_{rp}", None)
+                if up is None:
+                    break
+                if up < 0:
+                    continue
+                equip = self.unit.equip_slot[ep - 1]
+                if equip.id == 999999:
+                    continue
+                if not equip.is_slot:
+                    await step(f"{ep}位装备", self.unit_equip_slot_aware(equip.id, ep))
+                if self.unit.equip_slot[ep - 1].is_slot and self.unit.equip_slot[ep - 1].enhancement_level < up:
+                    await step(f"{ep}位装备强化", self.unit_equip_enhance_aware(ep, up))
+
+        if limit.skill_level is not None:
+            target_skill = limit.skill_level
+            unit = self.unit
+            skills = []
+            if unit.union_burst:
+                skills.append((eSkillLocationCategory.UNION_BURST_SKILL, lambda: self.unit.union_burst[0], unit.union_burst[0].skill_level))
+            if unit.main_skill:
+                skills.append((eSkillLocationCategory.MAIN_SKILL_1, lambda: self.unit.main_skill[0], unit.main_skill[0].skill_level))
+            if len(unit.main_skill) > 1:
+                skills.append((eSkillLocationCategory.MAIN_SKILL_2, lambda: self.unit.main_skill[1], unit.main_skill[1].skill_level))
+            if unit.ex_skill:
+                skills.append((eSkillLocationCategory.EX_SKILL_1, lambda: self.unit.ex_skill[0], unit.ex_skill[0].skill_level))
+            for location, skill, current in skills:
+                if current < target_skill:
+                    await step(f"技能{self.skill_name[location]}", self.unit_skill_up_aware(location, skill, target_skill))
+
+        if self._counted_enhance_happened(before, self._counting_state()):
+            return True
+        detail = "；".join(errors) if errors else "已达同步上限"
+        raise AbortError(f"{self.unit_name}无法通过同步强化完成强化任务（{detail}）")
+
+    async def do_task(self, client: pcrclient):
+        self.client = client
+
+        missions = self._active_missions()
+        if not missions:
+            raise SkipError("当前没有「任意强化」每日任务")
+        mission_ids = {mission.daily_mission_id for mission in missions}
+        if any(
+            mission.mission_id in mission_ids and mission.mission_status != eMissionStatusType.NoClear
+            for mission in (client.data.missions or [])
+        ):
+            raise SkipError("今日已完成任意强化任务")
+
+        unit_ids = []
+        for unit_id in self.get_config('daily_any_enhance_units'):
+            unit_id = int(unit_id)
+            if unit_id in client.data.unit and unit_id not in unit_ids:
+                unit_ids.append(unit_id)
+        if not unit_ids:
+            raise AbortError("请先选择已解锁的强化角色")
+
+        random.shuffle(unit_ids)
+        last_error = None
+        for unit_id in unit_ids:
+            self.unit_id = unit_id
+            try:
+                await self.synchro_enhance()
+            except Exception as e:
+                last_error = e
+                self._log(f"跳过{self.unit_name}: {e}")
+                continue
+            self._log(f"已对{self.unit_name}进行同步强化，完成任意强化任务")
+            return
+        raise AbortError(f"所选角色均无法通过同步强化完成任意强化任务：{last_error}")
 
 @description('仅支持设置未装备专武的角色，优先使用低专武球')
 @name('设置专武球')

@@ -571,6 +571,20 @@ class CaravanGame:
 
         self.state = eState.IDLE
 
+    async def resync_position(self):
+        """落在传送格后，实际落点由服务端决定，本地步行的 current_block_id 会过期。
+        重新拉一次 top 把服务端的真实位置（及捷径/若菜状态）同步回来。"""
+        old_block_id = self.current_block_id
+        resp = await self.client.caravan_top()
+        if resp.block_id:
+            self.current_block_id = resp.block_id
+        if resp.shortcut_block_id:
+            self.shortcut_block_id = resp.shortcut_block_id
+        self._log(f"位置同步：{old_block_id} -> {self.current_block_id}")
+        if resp.rival_info and resp.rival_info.block_id and not self.rival_info:
+            self._log(f"若菜出现于{resp.rival_info.block_id}")
+            self.rival_info = resp.rival_info
+
     async def update_rival_info(self, rival_info: RivalInfo):
         if not rival_info or (not rival_info.block_id and not rival_info.after_block_id):
             return
@@ -814,6 +828,17 @@ class CaravanGame:
 
             elif block_type == eBlockType.PARTY:
                 self._log("派对块 -> IDLE")
+                self.state = eState.RIVAL_TURN_PROGRESS
+                return
+
+            elif block_type == eBlockType.START_POINT:
+                self._log("起点块 -> IDLE")
+                self.state = eState.RIVAL_TURN_PROGRESS
+                return
+
+            elif block_type in (eBlockType.WARP, eBlockType.WARP_START_POINT, eBlockType.WARP_END_POINT):
+                self._log(f"传送块 {block_type.name} -> 重新同步位置")
+                await self.resync_position()
                 self.state = eState.RIVAL_TURN_PROGRESS
                 return
 

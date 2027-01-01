@@ -1411,6 +1411,16 @@ class database():
             and self.parse_time(mission.start_time) <= apiclient.datetime < self.parse_time(mission.end_time)
         ), None)
 
+    def get_active_daily_missions(self, mission_condition: Optional[int] = None, desc_keyword: Optional[str] = None) -> List[DailyMissionDatum]:
+        """当前时间生效的每日任务，可按 condition 类型或 description 关键字过滤"""
+        now = apiclient.datetime
+        return [
+            mission for mission in self.daily_mission_data.values()
+            if self.parse_time(mission.start_time) <= now < self.parse_time(mission.end_time)
+            and (mission_condition is None or mission.mission_condition == mission_condition)
+            and (desc_keyword is None or desc_keyword in (mission.description or ''))
+        ]
+
 
     @lazy_property
     def season_pack(self) -> Dict[int, SeasonPack]:

@@ -113,6 +113,7 @@ daily_modules = ModuleList(
 
         jjc_daily,
         pjjc_daily,
+        daily_any_enhance,
         # unit_equip_enhance_up,
         # unit_skill_level_up,
 
