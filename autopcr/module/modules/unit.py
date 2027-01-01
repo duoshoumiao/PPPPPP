@@ -837,9 +837,7 @@ class unit_skill_level_up(UnitController):
                 self._log(f"所有技能均等于角色等级{self.unit.unit_level}级，需提升角色等级")
                 await self.unit_level_up_aware(self.unit.unit_level + 1)
 
-@description('完成每日任务「进行以下任意强化1次：角色技能、装备★、公主骑士强化」（mission_condition 6019）'
-             '\n会自动查找当前生效的该日常，从下方所选角色中随机抽取一个做同步强化（只走同步免费强化，不消耗任何材料）；'
-             '抽到的角色已达同步上限时顺延尝试下一个，全部失败则中止')
+@description('完成每日任务「进行以下任意强化1次」，从所选角色里随机抽一个做同步免费强化（不消耗材料）')
 @name('完成任意强化任务')
 @unitlist("daily_any_enhance_units", "强化角色")
 @default(False)
@@ -995,7 +993,7 @@ class daily_any_enhance(UnitController):
         text = str(e).strip()
         if not text:
             text = e.__class__.__name__
-        return text.splitlines()[0][:60]
+        return text.splitlines()[0][:24]
 
     def _summary(self, unit_id: int, before, after) -> str:
         name = db.get_unit_name(unit_id)
@@ -1040,7 +1038,7 @@ class daily_any_enhance(UnitController):
             raise AbortError("请先选择已解锁的强化角色")
 
         random.shuffle(unit_ids)
-        skipped = []
+        reasons = []
         for unit_id in unit_ids:
             self.unit_id = unit_id
             before = self._state()
@@ -1057,8 +1055,9 @@ class daily_any_enhance(UnitController):
             if ok:
                 self._log(self._summary(unit_id, before, self._state()))
                 return
-            skipped.append(f"{self.unit_name}({reason})")
-        raise AbortError("所选角色均无法同步完成任意强化：" + "、".join(skipped))
+            reasons.append(reason)
+        brief = "，".join(f"{r}×{c}" for r, c in Counter(reasons).most_common(2))
+        raise AbortError(f"未完成：所选{len(unit_ids)}个角色均无法同步强化（{brief}）")
 
 @description('仅支持设置未装备专武的角色，优先使用低专武球')
 @name('设置专武球')
