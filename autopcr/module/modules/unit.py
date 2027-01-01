@@ -875,21 +875,21 @@ class daily_any_enhance(UnitController):
             raise AbortError(f"{self.unit_name}技能{self.skill_name[location]}升至{target_level}级不在同步免费范围内")
         await super().unit_skill_up(location, target_level, current_level, free)
 
-    def _counting_state(self):
-        """会计入该日常的强化状态：技能等级 与 装备星级"""
+    def _state(self):
         unit = self.unit
         return (
-            tuple(skill.skill_level for skill in unit.union_burst + unit.main_skill + unit.ex_skill),
+            unit.unit_level,
+            unit.promotion_level,
             tuple((equip.is_slot, equip.enhancement_level) for equip in unit.equip_slot),
+            tuple(skill.skill_level for skill in unit.union_burst + unit.main_skill + unit.ex_skill),
         )
 
     @staticmethod
     def _counted_enhance_happened(before, after) -> bool:
-        before_skill, before_equip = before
-        after_skill, after_equip = after
+        before_skill, after_skill = before[3], after[3]
         if after_skill != before_skill:
             return True
-        for (b_slot, b_star), (_, a_star) in zip(before_equip, after_equip):
+        for (b_slot, b_star), (_, a_star) in zip(before[2], after[2]):
             if b_slot and a_star > b_star:  # 已装备装备的星级提升
                 return True
             if not b_slot and a_star > 0:   # 新穿上的装备直接强化出了星级
@@ -903,6 +903,25 @@ class daily_any_enhance(UnitController):
             or self.ANY_ENHANCE_DESC_KEYWORD in (mission.description or '')
         ]
 
+    async def _free_equip_slot(self, slot_num: int):
+        """免费穿上该槽位的推荐装备（只走同步免费路径）"""
+        equip = self.unit.equip_slot[slot_num - 1]
+        if equip.is_slot or equip.id == 999999:
+            return
+        need_level = db.equip_data[equip.id].require_level
+        if need_level > self.unit.unit_level:
+            await self.unit_level_up_aware(need_level)
+        await self.unit_equip_slot(equip.id, slot_num, True)
+
+    async def _free_equip_enhance(self, slot_num: int, star: int):
+        """免费强化该槽位装备到指定星级（只走同步免费路径）"""
+        equip = self.unit.equip_slot[slot_num - 1]
+        if not equip.is_slot or equip.id == 999999:
+            return
+        star = min(star, db.get_equip_max_star(equip.id))
+        if equip.enhancement_level < star:
+            await self.unit_equip_enhance(equip.id, slot_num, star, True)
+
     async def synchro_enhance(self):
         """按当前同步上限对该角色做同步强化（只走免费路径），返回是否完成了计入日常的强化"""
         self.auto_level_up = True
@@ -914,9 +933,9 @@ class daily_any_enhance(UnitController):
 
         limit = await self.is_growth_unit()
         if not limit:
-            raise AbortError(f"{self.unit_name}没有可用的同步强化")
+            raise AbortError("没有可用的同步强化")
 
-        before = self._counting_state()
+        before = self._state()
         errors = []
 
         async def step(name, coro):
@@ -944,13 +963,10 @@ class daily_any_enhance(UnitController):
                     break
                 if up < 0:
                     continue
-                equip = self.unit.equip_slot[ep - 1]
-                if equip.id == 999999:
+                if self.unit.equip_slot[ep - 1].id == 999999:
                     continue
-                if not equip.is_slot:
-                    await step(f"{ep}位装备", self.unit_equip_slot_aware(equip.id, ep))
-                if self.unit.equip_slot[ep - 1].is_slot and self.unit.equip_slot[ep - 1].enhancement_level < up:
-                    await step(f"{ep}位装备强化", self.unit_equip_enhance_aware(ep, up))
+                await step(f"{ep}位装备", self._free_equip_slot(ep))
+                await step(f"{ep}位装备强化", self._free_equip_enhance(ep, up))
 
         if limit.skill_level is not None:
             target_skill = limit.skill_level
@@ -968,10 +984,39 @@ class daily_any_enhance(UnitController):
                 if current < target_skill:
                     await step(f"技能{self.skill_name[location]}", self.unit_skill_up_aware(location, skill, target_skill))
 
-        if self._counted_enhance_happened(before, self._counting_state()):
+        if self._counted_enhance_happened(before, self._state()):
             return True
-        detail = "；".join(errors) if errors else "已达同步上限"
-        raise AbortError(f"{self.unit_name}无法通过同步强化完成强化任务（{detail}）")
+        if errors:
+            raise AbortError("；".join(errors))
+        raise AbortError("已达同步上限")
+
+    @staticmethod
+    def _brief_reason(e) -> str:
+        text = str(e).strip()
+        if not text:
+            text = e.__class__.__name__
+        return text.splitlines()[0][:60]
+
+    def _summary(self, unit_id: int, before, after) -> str:
+        name = db.get_unit_name(unit_id)
+        b_lv, b_pr, b_eq, b_sk = before
+        a_lv, a_pr, a_eq, a_sk = after
+        parts = []
+        if a_lv > b_lv:
+            parts.append(f"{a_lv}级")
+        if a_pr > b_pr:
+            parts.append(f"品级{a_pr}")
+        equipped = sum(1 for (b_slot, _), (a_slot, _) in zip(b_eq, a_eq) if not b_slot and a_slot)
+        if equipped:
+            parts.append(f"装备{equipped}件")
+        starred = sum(1 for (_, b_star), (_, a_star) in zip(b_eq, a_eq) if a_star > b_star)
+        if starred:
+            parts.append(f"强化{starred}件")
+        skill_up = sum(1 for b, a in zip(b_sk, a_sk) if a > b)
+        if skill_up:
+            parts.append(f"技能{skill_up}项")
+        detail = "/".join(parts) if parts else "无变化"
+        return f"完成任意强化任务：{name} 同步强化（{detail}）"
 
     async def do_task(self, client: pcrclient):
         self.client = client
@@ -987,7 +1032,7 @@ class daily_any_enhance(UnitController):
             raise SkipError("今日已完成任意强化任务")
 
         unit_ids = []
-        for unit_id in self.get_config('daily_any_enhance_units'):
+        for unit_id in (self.get_config('daily_any_enhance_units') or []):
             unit_id = int(unit_id)
             if unit_id in client.data.unit and unit_id not in unit_ids:
                 unit_ids.append(unit_id)
@@ -995,18 +1040,25 @@ class daily_any_enhance(UnitController):
             raise AbortError("请先选择已解锁的强化角色")
 
         random.shuffle(unit_ids)
-        last_error = None
+        skipped = []
         for unit_id in unit_ids:
             self.unit_id = unit_id
+            before = self._state()
+            saved_log = self.log
+            self.log = []  # 屏蔽同步细节日志，成功时只输出一行摘要
             try:
-                await self.synchro_enhance()
+                ok = await self.synchro_enhance()
+                reason = "" if ok else "已达同步上限"
             except Exception as e:
-                last_error = e
-                self._log(f"跳过{self.unit_name}: {e}")
-                continue
-            self._log(f"已对{self.unit_name}进行同步强化，完成任意强化任务")
-            return
-        raise AbortError(f"所选角色均无法通过同步强化完成任意强化任务：{last_error}")
+                ok = False
+                reason = self._brief_reason(e)
+            finally:
+                self.log = saved_log
+            if ok:
+                self._log(self._summary(unit_id, before, self._state()))
+                return
+            skipped.append(f"{self.unit_name}({reason})")
+        raise AbortError("所选角色均无法同步完成任意强化：" + "、".join(skipped))
 
 @description('仅支持设置未装备专武的角色，优先使用低专武球')
 @name('设置专武球')
