@@ -81,7 +81,7 @@ daily_modules = ModuleList(
         underground_skip,
         mirage_floor_receive,
         mirage_nemesis_sweep,
-        tower_cloister_sweep,
+        # tower_cloister_sweep,
         smart_very_hard_sweep,
         jjc_reward,
         role_mission_get,

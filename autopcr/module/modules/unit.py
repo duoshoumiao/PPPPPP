@@ -1022,10 +1022,16 @@ class daily_any_enhance(UnitController):
         missions = self._active_missions()
         if not missions:
             raise SkipError("当前没有「任意强化」每日任务")
+
+        # 任务状态以服务器最新数据为准：
+        # 单跑时本地 client.data.missions 可能还是旧缓存；
+        # 清日常时前面跑的活动模块（如 mre/top）会把 client.data.missions 覆盖成活动任务，
+        # 直接读本地会误判为未完成，导致每次清日常都重复去强化。
+        user_missions = (await client.mission_index()).missions or []
         mission_ids = {mission.daily_mission_id for mission in missions}
         if any(
             mission.mission_id in mission_ids and mission.mission_status != eMissionStatusType.NoClear
-            for mission in (client.data.missions or [])
+            for mission in user_missions
         ):
             raise SkipError("今日已完成任意强化任务")
 
